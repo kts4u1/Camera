@@ -979,11 +979,21 @@ function draw(now) {
     idle: '범위 밖', low: '테이블', mouth: '마시는 중', moving: '움직임', static: '고정 물체',
     holding: '인증 중', noface: '카메라 안 봄', counted: '완료', cooldown: '대기',
   };
+  // 한 사람에게 잔이 둘 이상 잡히면(오인식 포함) 가장 앞선 하나만 원과 문구를 띄움 → 문구가 겹치지 않게
+  const RANK = { counted: 3, holding: 2, cooldown: 1 };
+  const bestBySeat = new Map();
+  for (const t of state.tracks) {
+    if (!t.seatId || !RANK[t.state]) continue;
+    const cur = bestBySeat.get(t.seatId);
+    const better =
+      !cur || RANK[t.state] > RANK[cur.state] || (RANK[t.state] === RANK[cur.state] && t.progress > cur.progress);
+    if (better) bestBySeat.set(t.seatId, t);
+  }
   for (const t of state.tracks) {
     const r = boxToScreen(t.box, v);
     const seat = t.seatId ? state.counter.getSeat(t.seatId) : null;
     // 카메라를 안 보고 잔을 든 사람(건배 중 등)은 원도 문구도 띄우지 않음 → 카메라를 보며 잔을 든 사람만 안내
-    const active = t.state === 'holding' || t.state === 'counted' || t.state === 'cooldown';
+    const active = !!RANK[t.state] && (!t.seatId || bestBySeat.get(t.seatId) === t);
     if (!active) {
       ctx.lineWidth = 1.5;
       ctx.strokeStyle = 'rgba(255,255,255,0.35)';
