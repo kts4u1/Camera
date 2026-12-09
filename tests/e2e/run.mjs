@@ -171,8 +171,12 @@ try {
   server.kill();
 }
 
-// MediaPipe는 정보성 로그(INFO:/W0000 등)도 console.error로 찍으므로 제외
-const realErrors = errors.filter((e) => !/favicon|\] INFO:|\] [WI]\d{4} /.test(e));
+// MediaPipe는 정보성 로그(INFO:/W0000 등)도 console.error로 찍으므로 제외.
+// MediaPipe 기본 사용 통계 전송(odml.pa.googleapis.com)이 보안 정책에 막히는 것은 의도된 동작이라 제외.
+// 그 밖의 보안 정책 위반은 오류로 취급(필요한 리소스가 막혔다는 뜻).
+const realErrors = errors.filter(
+  (e) => !/favicon|\] INFO:|\] [WI]\d{4} /.test(e) && !/odml\.pa\.googleapis\.com/.test(e),
+);
 if (realErrors.length) {
   console.error('콘솔 오류:\n' + realErrors.join('\n'));
   failed = true;

@@ -2,6 +2,11 @@
 <html lang="ko">
 <head>
   <meta charset="utf-8" />
+  <!--
+    보안 정책: 이 페이지는 AI 엔진(jsDelivr)과 모델 파일(Google 저장소)을 내려받는 것 외에는 외부와 통신할 수 없습니다.
+    MediaPipe 라이브러리에 기본으로 들어 있는 사용 통계 전송(odml.pa.googleapis.com)도 이 정책으로 차단됩니다.
+  -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net 'wasm-unsafe-eval'; connect-src 'self' https://cdn.jsdelivr.net https://storage.googleapis.com; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
   <meta name="theme-color" content="#111318" />
   <meta name="apple-mobile-web-app-capable" content="yes" />

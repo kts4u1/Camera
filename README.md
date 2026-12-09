@@ -81,6 +81,10 @@ Netlify, Vercel, Cloudflare Pages 같은 정적 호스팅에 폴더를 그대로
 - 얼굴은 **위치를 잡는 데만** 쓰고, 얼굴 특징값(생체정보)은 만들지도 저장하지도 않습니다.
 - 자리 이름·잔 수·기록은 이 기기의 브라우저 저장소(localStorage)에만 남습니다. 인증샷은 메모리에만 있다가 페이지를 닫으면 사라집니다.
 - AI 엔진(MediaPipe)과 모델 파일은 처음 실행할 때 jsDelivr·Google 저장소에서 내려받습니다(약 6MB, 이후 브라우저 캐시 사용).
+- 페이지에 보안 정책(Content-Security-Policy)을 걸어, 위 두 곳에서 내려받는 것 외에는 **브라우저가 외부 통신 자체를 막습니다.**
+  MediaPipe 라이브러리에는 사용 통계(라이브러리 버전·처리 시간 같은 수치, 영상은 아님)를 Google(`odml.pa.googleapis.com`)로
+  보내는 기능이 기본으로 들어 있는데, 끄는 옵션이 없어서 이 정책으로 차단했습니다. 개발자 도구 콘솔에 보이는
+  `Refused to connect ... odml.pa.googleapis.com` 메시지가 그 차단 기록입니다.
 
 ## 개발
 
