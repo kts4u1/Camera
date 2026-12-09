@@ -1,0 +1,213 @@
+// MediaPipe(구글의 온디바이스 AI) 얼굴·사물 인식 래퍼.
+// 영상은 서버로 보내지 않고 브라우저 안(WebAssembly/WebGL)에서만 분석합니다.
+//
+// 작은 대상을 잘 잡기 위한 조각 분석(tiling):
+//   AI 모델은 입력을 작게 줄여서 보기 때문에(얼굴 192px, 사물 320px) 테이블 끝자리의 얼굴이나 소주잔은
+//   전체 화면에서 너무 작아져 놓치기 쉽습니다. 그래서 화면을 겹치는 조각으로 나눠 각각 분석한 뒤 합칩니다.
+
+import { RESOURCES, CUP_LABELS } from './config.js';
+import { makeTiles, nms, touchesInnerEdge } from './geometry.js';
+
+// 이 시간(ms) 안에 사물 인식 1회가 끝나면 충분히 빠르다고 보고 다른 실행 방식은 시험하지 않음
+const FAST_ENOUGH_MS = 60;
+
+async function createPair(mp, fileset, delegate, objectModel, log) {
+  let face;
+  let faceModel = 'full';
+  const faceOpts = (path) => ({
+    baseOptions: { modelAssetPath: path, delegate },
+    runningMode: 'IMAGE',
+    minDetectionConfidence: 0.5,
+  });
+  try {
+    face = await mp.FaceDetector.createFromOptions(fileset, faceOpts(RESOURCES.faceModels.full));
+  } catch (err) {
+    log?.(`원거리 얼굴 모델을 불러오지 못해 근거리 모델을 씁니다 (${err?.message ?? err})`);
+    faceModel = 'short';
+    face = await mp.FaceDetector.createFromOptions(fileset, faceOpts(RESOURCES.faceModels.short));
+  }
+  let obj;
+  try {
+    obj = await mp.ObjectDetector.createFromOptions(fileset, {
+      baseOptions: {
+        modelAssetPath: RESOURCES.objectModels[objectModel] ?? RESOURCES.objectModels.lite0,
+        delegate,
+      },
+      runningMode: 'IMAGE',
+      scoreThreshold: 0.15,
+      maxResults: 20,
+      categoryAllowlist: CUP_LABELS,
+    });
+  } catch (err) {
+    face.close();
+    throw err;
+  }
+  return { face, obj, delegate, faceModel };
+}
+
+function benchmark(task, canvas, runs = 3) {
+  task.detect(canvas); // 첫 실행은 준비 시간이 섞여 있어 제외
+  const t0 = performance.now();
+  for (let i = 0; i < runs; i++) task.detect(canvas);
+  return (performance.now() - t0) / runs;
+}
+
+/**
+ * 모델을 불러오고, 이 기기에서 더 빠른 실행 방식(GPU / CPU)을 직접 재서 고릅니다.
+ * 대부분의 휴대폰은 GPU가 빠르지만, 그래픽 가속이 없는 환경에서는 CPU(WebAssembly)가 몇 배 빠르기도 합니다.
+ * 주소에 ?delegate=CPU 또는 ?delegate=GPU 를 붙이면 강제로 지정할 수 있습니다.
+ * @param {{ objectModel?: 'lite0'|'lite2', onStatus?: (msg:string)=>void, log?: (msg:string)=>void }} opts
+ */
+export async function loadDetectors({ objectModel = 'lite0', onStatus, log } = {}) {
+  onStatus?.('AI 엔진 불러오는 중…');
+  const mp = await import(RESOURCES.bundle);
+  const fileset = await mp.FilesetResolver.forVisionTasks(RESOURCES.wasmBase);
+
+  const forced = new URLSearchParams(location.search).get('delegate')?.toUpperCase();
+  const order = forced === 'CPU' ? ['CPU'] : forced === 'GPU' ? ['GPU'] : ['GPU', 'CPU'];
+
+  const canvas = document.createElement('canvas');
+  canvas.width = 640;
+  canvas.height = 360;
+  const g = canvas.getContext('2d');
+  const grad = g.createLinearGradient(0, 0, 640, 360);
+  grad.addColorStop(0, '#444');
+  grad.addColorStop(1, '#bbb');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 640, 360);
+
+  let best = null;
+  for (const delegate of order) {
+    onStatus?.(best ? '이 기기에 더 빠른 방식이 있는지 확인하는 중…' : '얼굴·잔 인식 모델 불러오는 중…');
+    try {
+      const pair = await createPair(mp, fileset, delegate, objectModel, log);
+      pair.ms = benchmark(pair.obj, canvas);
+      log?.(`${delegate}: 잔 인식 1회 ${pair.ms.toFixed(0)}ms`);
+      if (!best || pair.ms < best.ms) {
+        if (best) {
+          best.face.close();
+          best.obj.close();
+        }
+        best = pair;
+      } else {
+        pair.face.close();
+        pair.obj.close();
+      }
+      if (best.ms <= FAST_ENOUGH_MS) break;
+    } catch (err) {
+      log?.(`${delegate} 실행 방식을 쓸 수 없어요 (${err?.message ?? err})`);
+    }
+  }
+  if (!best) throw new Error('AI 모델을 불러오지 못했어요. 인터넷 연결을 확인하고 다시 시도해 주세요.');
+
+  return new Detectors({
+    face: best.face,
+    obj: best.obj,
+    delegate: best.delegate,
+    faceModel: best.faceModel,
+    objectModel,
+    benchMs: best.ms,
+  });
+}
+
+export class Detectors {
+  constructor({ face, obj, delegate, faceModel, objectModel, benchMs = 0 }) {
+    this.face = face;
+    this.obj = obj;
+    this.delegate = delegate;
+    this.faceModel = faceModel;
+    this.objectModel = objectModel;
+    this.benchMs = benchMs;
+    this.canvas = document.createElement('canvas');
+    this.ctx = this.canvas.getContext('2d');
+    this.lastMs = { face: 0, cups: 0 };
+  }
+
+  /**
+   * 지정한 영역(tile)마다 잘라서 task를 돌리고 결과를 원본 픽셀 좌표로 모읍니다.
+   * @param source video / canvas / image
+   * @param {Array<{x,y,w,h,inner}>} tiles
+   */
+  _runOnTiles(task, source, tiles, maxSide) {
+    const out = [];
+    for (const tile of tiles) {
+      const s = Math.min(1, maxSide / Math.max(tile.w, tile.h));
+      const cw = Math.max(1, Math.round(tile.w * s));
+      const ch = Math.max(1, Math.round(tile.h * s));
+      if (this.canvas.width !== cw || this.canvas.height !== ch) {
+        this.canvas.width = cw;
+        this.canvas.height = ch;
+      }
+      this.ctx.drawImage(source, tile.x, tile.y, tile.w, tile.h, 0, 0, cw, ch);
+      const result = task.detect(this.canvas);
+      for (const det of result.detections) {
+        const bb = det.boundingBox;
+        if (!bb) continue;
+        const local = { x: bb.originX / s, y: bb.originY / s, w: bb.width / s, h: bb.height / s };
+        const cat = det.categories?.[0];
+        out.push({
+          x: tile.x + local.x,
+          y: tile.y + local.y,
+          w: local.w,
+          h: local.h,
+          score: cat?.score ?? 0,
+          label: cat?.categoryName || 'face',
+          edge: touchesInnerEdge(local, tile),
+        });
+      }
+    }
+    return out;
+  }
+
+  /** @param {number[][]} grids 예: [[1,1],[2,1]] */
+  _runTiled(task, source, W, H, grids, maxSide) {
+    const tiles = grids.flatMap(([cols, rows]) => makeTiles(W, H, cols, rows, 0.15));
+    return this._runOnTiles(task, source, tiles, maxSide);
+  }
+
+  /** 얼굴 인식 (원본 픽셀 좌표). */
+  detectFaces(source, W, H, grids, minScore = 0.5) {
+    const t0 = performance.now();
+    const raw = this._runTiled(this.face, source, W, H, grids, 640).filter((d) => d.score >= minScore);
+    const faces = nms(raw, { iouThreshold: 0.3, containThreshold: 0.6 })
+      // 아주 작은 얼굴(오인식 가능성 높음) 제외
+      .filter((f) => f.w >= W * 0.012);
+    this.lastMs.face = performance.now() - t0;
+    return faces;
+  }
+
+  /** 잔 인식: 화면 전체를 격자로 (원본 픽셀 좌표). */
+  detectCups(source, W, H, grids) {
+    const t0 = performance.now();
+    const raw = this._runTiled(this.obj, source, W, H, grids, 640);
+    const cups = nms(raw, { iouThreshold: 0.45, containThreshold: 0.75 });
+    this.lastMs.cups = performance.now() - t0;
+    return cups;
+  }
+
+  /**
+   * 잔 인식: 지정한 구역들만 잘라 확대해서 (원본 픽셀 좌표).
+   * @param {Array<{x,y,w,h}>} zones 픽셀 좌표 구역 (자리별 '잔 보여주는 구역')
+   */
+  detectCupsInZones(source, W, H, zones) {
+    const t0 = performance.now();
+    const tiles = [];
+    for (const z of zones) {
+      const x = Math.max(0, Math.floor(z.x));
+      const y = Math.max(0, Math.floor(z.y));
+      const w = Math.min(W, Math.ceil(z.x + z.w)) - x;
+      const h = Math.min(H, Math.ceil(z.y + z.h)) - y;
+      if (w < 24 || h < 24) continue;
+      tiles.push({ x, y, w, h, inner: { left: x > 0, top: y > 0, right: x + w < W, bottom: y + h < H } });
+    }
+    const raw = this._runOnTiles(this.obj, source, tiles, 640);
+    const cups = nms(raw, { iouThreshold: 0.45, containThreshold: 0.75 });
+    this.lastMs.cups = performance.now() - t0;
+    return cups;
+  }
+
+  close() {
+    this.face?.close();
+    this.obj?.close();
+  }
+}

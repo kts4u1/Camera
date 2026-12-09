@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+  <meta name="theme-color" content="#111318" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>잔 카운터</title>
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="icons/icon-192.png" />
+  <link rel="stylesheet" href="css/style.css" />
+</head>
+<body data-mode="intro">
+  <div id="stage">
+    <video id="video" playsinline muted autoplay></video>
+    <canvas id="overlay"></canvas>
+    <div id="hint" class="hint" hidden></div>
+    <div id="toasts" aria-live="polite"></div>
+  </div>
+
+  <!-- 상단 바 -->
+  <header id="topbar" class="only-live">
+    <div class="brand">🍶 <span>잔 카운터</span></div>
+    <div id="total" class="total">총 0잔</div>
+    <div id="status" class="status">준비 중</div>
+    <nav class="actions">
+      <button id="btn-seats" class="ghost" title="자리 설정">👥<span class="label"> 자리</span></button>
+      <button id="btn-log" class="ghost" title="기록">📋<span class="label"> 기록</span></button>
+      <button id="btn-settings" class="ghost" title="설정">⚙️</button>
+    </nav>
+  </header>
+
+  <!-- 하단 점수판 -->
+  <footer id="scoreboard" class="only-counting"></footer>
+
+  <!-- 시작 화면 -->
+  <section id="screen-intro" class="screen">
+    <div class="card intro">
+      <h1>🍶 잔 카운터</h1>
+      <p class="lead">다 마신 <b>빈 잔을 카메라에 보여주면</b><br />자리별로 몇 잔 마셨는지 자동으로 세어 줘요.</p>
+      <ol class="steps">
+        <li><b>폰 세우기</b> — 테이블 끝에 폰을 세워 모두의 얼굴이 화면에 들어오게 놓아 주세요. (가로 권장)</li>
+        <li><b>자리 등록</b> — AI가 얼굴을 한 번 인식해서 각자의 자리를 기억해요. 이름만 적어 주세요.</li>
+        <li><b>빈 잔 보여주기</b> — 다 마신 잔을 가슴~어깨 높이로 들어 카메라 쪽으로 1초간 보여주면 +1!</li>
+      </ol>
+      <p class="note">화장실에 다녀와도 괜찮아요. 얼굴이 아니라 <b>자리 위치</b>로 사람을 구분해요.</p>
+
+      <div class="buttons">
+        <button id="btn-resume" class="primary" hidden>이어서 하기</button>
+        <button id="btn-start-front" class="primary">전면 카메라로 시작 <small>화면이 사람들 쪽을 향해요 · 추천</small></button>
+        <button id="btn-start-back">후면 카메라로 시작</button>
+        <label class="button file">
+          영상 파일로 테스트
+          <input id="file-input" type="file" accept="video/*" hidden />
+        </label>
+      </div>
+
+      <p class="privacy">🔒 영상은 서버로 전송·저장되지 않고 이 기기 안에서만 분석돼요. 얼굴은 자리 위치를 잡는 데만 쓰고 얼굴 특징(생체정보)은 저장하지 않아요.</p>
+      <p class="privacy">음주 페이스 확인용이에요. 과음은 건강에 해로워요. 🙂</p>
+    </div>
+  </section>
+
+  <!-- 로딩 / 오류 -->
+  <section id="screen-loading" class="screen" hidden>
+    <div class="card center">
+      <div class="spinner" aria-hidden="true"></div>
+      <p id="loading-text">불러오는 중…</p>
+      <p class="small muted">처음 한 번은 AI 모델(약 6MB)을 내려받느라 시간이 걸려요.</p>
+    </div>
+  </section>
+
+  <section id="screen-error" class="screen" hidden>
+    <div class="card center">
+      <h2>😥 문제가 생겼어요</h2>
+      <p id="error-text"></p>
+      <button id="btn-error-back" class="primary">처음으로</button>
+    </div>
+  </section>
+
+  <!-- 자리 등록 패널 -->
+  <aside id="panel-setup" class="panel" hidden>
+    <div class="panel-head">
+      <h2>👥 자리 등록</h2>
+    </div>
+    <div class="panel-body">
+      <p class="small">모두 카메라를 봐 주세요. 흰 네모가 얼굴을 찾은 거예요.</p>
+      <div class="row">
+        <button id="btn-detect" class="primary grow">📸 얼굴 인식</button>
+        <button id="btn-recalibrate" class="grow" hidden title="이름과 잔 수는 그대로 두고 위치만 다시 맞춰요">📐 위치 맞추기</button>
+      </div>
+      <ul id="seat-list" class="seat-list"></ul>
+      <p class="small muted">얼굴이 안 잡힌 사람은 <b>화면에서 그 사람 얼굴을 탭</b>하면 자리를 추가할 수 있어요.</p>
+      <p class="small muted">폰을 옮겼거나 가로/세로를 바꿨다면 <b>위치 맞추기</b>를 눌러 주세요.</p>
+      <div class="row">
+        <button id="btn-clear-seats" class="grow danger" hidden>🗑 자리 모두 지우기</button>
+      </div>
+    </div>
+    <div class="panel-foot">
+      <button id="btn-setup-done" class="primary grow" disabled>카운트 시작 ▶</button>
+    </div>
+  </aside>
+
+  <!-- 기록 패널 -->
+  <aside id="panel-log" class="panel" hidden>
+    <div class="panel-head">
+      <h2>📋 기록</h2>
+      <button class="ghost close" data-close>✕</button>
+    </div>
+    <div class="panel-body">
+      <div id="summary" class="summary"></div>
+      <div class="row">
+        <button id="btn-share" class="grow">결과 공유/복사</button>
+      </div>
+      <ul id="log-list" class="log-list"></ul>
+    </div>
+  </aside>
+
+  <!-- 설정 패널 -->
+  <aside id="panel-settings" class="panel" hidden>
+    <div class="panel-head">
+      <h2>⚙️ 설정</h2>
+      <button class="ghost close" data-close>✕</button>
+    </div>
+    <div class="panel-body">
+      <h3>인식 감도</h3>
+      <label class="setting">
+        <span>잔 들고 있는 시간 <output data-for="holdMs"></output></span>
+        <input type="range" data-setting="holdMs" min="300" max="2000" step="100" />
+        <small>짧을수록 빨리 세지만 잘못 셀 수 있어요.</small>
+      </label>
+      <label class="setting">
+        <span>같은 사람 다시 세기까지 <output data-for="cooldownMs"></output></span>
+        <input type="range" data-setting="cooldownMs" min="3000" max="30000" step="1000" />
+        <small>한 잔이 두 번 세지는 걸 막아요.</small>
+      </label>
+      <label class="setting">
+        <span>잔 인식 최소 신뢰도 <output data-for="minCupScore"></output></span>
+        <input type="range" data-setting="minCupScore" min="0.15" max="0.7" step="0.05" />
+        <small>낮추면 소주잔처럼 작은 잔도 잘 잡지만 엉뚱한 물건을 잔으로 볼 수 있어요.</small>
+      </label>
+      <label class="setting">
+        <span>들어 올림 판정 높이 <output data-for="raiseLimit"></output></span>
+        <input type="range" data-setting="raiseLimit" min="0.5" max="2.5" step="0.1" />
+        <small>얼굴 높이의 몇 배 아래까지를 '들어 올렸다'로 볼지. 높이면 낮게 들어도 인정돼요.</small>
+      </label>
+      <label class="setting">
+        <span>자리 범위 <output data-for="reach"></output></span>
+        <input type="range" data-setting="reach" min="2" max="8" step="0.5" />
+        <small>얼굴 너비의 몇 배까지를 그 사람 자리로 볼지.</small>
+      </label>
+      <label class="setting check">
+        <input type="checkbox" data-setting="ignoreAtMouth" />
+        <span>입에 댄 잔(마시는 중)은 세지 않기</span>
+      </label>
+
+      <h3>성능</h3>
+      <label class="setting">
+        <span>잔 찾는 범위</span>
+        <select data-setting="cupPrecision">
+          <option value="seats">자리 주변만 확대해서 (추천)</option>
+          <option value="fast">화면 통째로 (빠름)</option>
+          <option value="normal">화면 좌우 2조각</option>
+          <option value="precise">화면 4조각 (느림)</option>
+        </select>
+        <small>'자리 주변'은 사람마다 얼굴~가슴 구역만 확대해서 봐요. 먼 자리의 작은 소주잔도 잘 잡지만, 인원이 많으면 조금 느려져요.</small>
+      </label>
+      <label class="setting">
+        <span>잔 인식 모델</span>
+        <select data-setting="objectModel">
+          <option value="lite0">가벼움 (EfficientDet-Lite0, 4.6MB)</option>
+          <option value="lite2">정확함 (EfficientDet-Lite2, 7.5MB, 느림)</option>
+        </select>
+        <small>바꾸면 모델을 다시 불러와요.</small>
+      </label>
+      <label class="setting">
+        <span>초당 분석 횟수 <output data-for="fps"></output></span>
+        <input type="range" data-setting="fps" min="2" max="15" step="1" />
+        <small>낮추면 배터리와 발열이 줄어요.</small>
+      </label>
+
+      <h3>알림</h3>
+      <label class="setting check"><input type="checkbox" data-setting="sound" /><span>카운트할 때 소리</span></label>
+      <label class="setting check"><input type="checkbox" data-setting="vibrate" /><span>카운트할 때 진동 (안드로이드)</span></label>
+      <label class="setting check"><input type="checkbox" data-setting="debug" /><span>인식 결과 모두 표시 (조정용)</span></label>
+
+      <h3>기타</h3>
+      <div class="row">
+        <button id="btn-switch-camera" class="grow">🔄 카메라 전환</button>
+      </div>
+      <div class="row">
+        <button id="btn-reset-settings" class="grow">설정 초기화</button>
+        <button id="btn-new-session" class="grow danger">새 술자리 시작</button>
+      </div>
+      <p class="small muted" id="engine-info"></p>
+    </div>
+  </aside>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

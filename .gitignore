@@ -1,0 +1,6 @@
+node_modules/
+vendor/
+test-results/
+tests/e2e/fixtures/
+tests/e2e/out/
+.DS_Store
