@@ -8,7 +8,7 @@
   -->
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net 'wasm-unsafe-eval'; connect-src 'self' https://cdn.jsdelivr.net https://storage.googleapis.com; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
-  <meta name="theme-color" content="#111318" />
+  <meta name="theme-color" content="#0b0d12" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -44,50 +44,193 @@
 
   <!-- 시작 화면 -->
   <section id="screen-intro" class="screen">
-    <div class="card intro">
-      <h1>🍶 잔 카운터</h1>
-      <p class="lead">다 마신 <b>빈 잔을 카메라에 보여주면</b><br />자리별로 몇 잔 마셨는지 자동으로 세어 줘요.</p>
-      <ol class="steps">
-        <li><b>폰 세우기</b> — 테이블 끝에 폰을 세워 모두의 얼굴이 화면에 들어오게 놓아 주세요. (가로 권장)</li>
-        <li><b>자리 등록</b> — AI가 얼굴을 한 번 인식해서 각자의 자리를 기억해요. 이름만 적어 주세요.
-          카메라를 <b>등지고 앉은 사람도 이때 한 번 뒤돌아</b> 카메라를 봐 주세요.</li>
-        <li><b>빈 잔 보여주기</b> — 다 마신 잔을 가슴~어깨 높이로 들어 카메라 쪽으로 1초간 보여주면 +1!
-          <b>잔 크기</b>로 소주잔 🍶 / 맥주잔 🍺 을 구분해서 따로 세요. 이때 <b>얼굴이 카메라를 보고 있어야</b> 세요
-          (등진 사람은 뒤돌아서, 옆모습만 보이는 사람은 고개를 돌려서).</li>
-      </ol>
-      <p class="note">화장실에 다녀와도 괜찮아요. 얼굴이 아니라 <b>자리 위치</b>로 사람을 구분해요.</p>
+    <div class="screen-bg" aria-hidden="true">
+      <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+    </div>
+    <div class="screen-inner">
+      <div class="intro">
+        <div class="intro-hero">
+          <div class="brand-row">
+            <img class="logo" src="icons/icon.svg" alt="" width="52" height="52" />
+            <span class="eyebrow">📸 카메라만 켜면 OK · 설치 필요 없음</span>
+          </div>
+          <h1 class="title">잔 카운터</h1>
+          <p class="tagline">빈 잔을 카메라에 보여주면 끝.<br />누가 몇 잔 마셨는지 AI가 세어 드려요.</p>
 
-      <div class="buttons">
-        <button id="btn-resume" class="primary" hidden>이어서 하기</button>
-        <button id="btn-start-front" class="primary">전면 카메라로 시작 <small>화면이 사람들 쪽을 향해요 · 추천</small></button>
-        <button id="btn-start-back">후면 카메라로 시작</button>
-        <label class="button file">
-          영상 파일로 테스트
-          <input id="file-input" type="file" accept="video/*" hidden />
-        </label>
+          <div class="hero-art">
+            <svg class="scene" viewBox="0 0 320 190" role="img" aria-label="두 사람이 빈 소주잔과 빈 맥주잔을 들어 보이자 각자 한 잔씩 더해지는 모습">
+              <defs>
+                <clipPath id="hs-clip"><rect width="320" height="190" rx="18" /></clipPath>
+                <linearGradient id="hs-bg" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0" stop-color="#262b3b" />
+                  <stop offset="1" stop-color="#151821" />
+                </linearGradient>
+                <radialGradient id="hs-lamp" cx="0.5" cy="0" r="0.75">
+                  <stop offset="0" stop-color="#ffd43b" stop-opacity="0.28" />
+                  <stop offset="1" stop-color="#ffd43b" stop-opacity="0" />
+                </radialGradient>
+                <linearGradient id="hs-body" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0" stop-color="#465066" />
+                  <stop offset="1" stop-color="#2a303d" />
+                </linearGradient>
+                <linearGradient id="hs-glass" x1="0" y1="0" x2="1" y2="0">
+                  <stop offset="0" stop-color="#ffffff" stop-opacity="0.32" />
+                  <stop offset="0.5" stop-color="#ffffff" stop-opacity="0.08" />
+                  <stop offset="1" stop-color="#ffffff" stop-opacity="0.22" />
+                </linearGradient>
+              </defs>
+              <g clip-path="url(#hs-clip)">
+                <rect width="320" height="190" fill="url(#hs-bg)" />
+                <rect width="320" height="190" fill="url(#hs-lamp)" />
+
+                <!-- 테이블과 소주병 -->
+                <rect y="150" width="320" height="40" fill="#1a1d26" />
+                <rect y="150" width="320" height="1.5" fill="#ffffff" fill-opacity="0.08" />
+                <path d="M153 152v-21q0-6 4.5-9.5v-9h5v9q4.5 3.5 4.5 9.5v21z" fill="#2f9e44" fill-opacity="0.9" />
+                <rect x="154.5" y="135" width="11" height="8" rx="1.5" fill="#d3f9d8" fill-opacity="0.85" />
+
+                <!-- 왼쪽 사람: 소주잔 -->
+                <path d="M54 152c0-27 15-42 38-42s38 15 38 42z" fill="url(#hs-body)" />
+                <circle cx="92" cy="76" r="20" fill="url(#hs-body)" />
+                <path d="M119 124l15-22" stroke="#3b4356" stroke-width="11" stroke-linecap="round" />
+                <path d="M129 86h16l-2.2 17h-11.6z" fill="url(#hs-glass)" stroke="#f1f3f5" stroke-opacity="0.85" stroke-width="1.6" stroke-linejoin="round" />
+                <rect x="67" y="52" width="50" height="50" rx="9" fill="none" stroke="#4dabf7" stroke-width="2" />
+                <rect x="67" y="36" width="34" height="14" rx="7" fill="#4dabf7" />
+                <text x="84" y="46.5" class="scene-name">민수</text>
+                <circle class="ring ring-s" cx="137" cy="95" r="17" fill="none" stroke="#69db7c" stroke-width="3.5" stroke-linecap="round" />
+                <g class="badge">
+                  <rect x="117" y="56" width="40" height="18" rx="9" fill="#69db7c" />
+                  <text x="137" y="69" class="scene-badge">+1 🍶</text>
+                </g>
+
+                <!-- 오른쪽 사람: 맥주잔 -->
+                <path d="M190 152c0-28 17-44 42-44s42 16 42 44z" fill="url(#hs-body)" />
+                <circle cx="232" cy="74" r="21" fill="url(#hs-body)" />
+                <path d="M204 122l-8-24" stroke="#3b4356" stroke-width="12" stroke-linecap="round" />
+                <path d="M190 75h4a6 6 0 0 1 6 6v8a6 6 0 0 1-6 6h-4" fill="none" stroke="#f1f3f5" stroke-opacity="0.85" stroke-width="2.4" />
+                <rect x="167" y="70" width="23" height="32" rx="3.5" fill="url(#hs-glass)" stroke="#f1f3f5" stroke-opacity="0.85" stroke-width="1.6" />
+                <rect x="169" y="96" width="19" height="4.5" rx="1.5" fill="#fab005" fill-opacity="0.55" />
+                <path d="M170 75q3 3 6 0t6 0 6 0" fill="none" stroke="#ffffff" stroke-opacity="0.35" stroke-width="1.2" />
+                <rect x="206" y="49" width="52" height="52" rx="9" fill="none" stroke="#f783ac" stroke-width="2" />
+                <rect x="224" y="33" width="34" height="14" rx="7" fill="#f783ac" />
+                <text x="241" y="43.5" class="scene-name">지영</text>
+                <circle class="ring ring-l d2" cx="181" cy="86" r="25" fill="none" stroke="#ffa94d" stroke-width="3.5" stroke-linecap="round" />
+                <g class="badge d2">
+                  <rect x="161" y="40" width="40" height="18" rx="9" fill="#ffa94d" />
+                  <text x="181" y="53" class="scene-badge">+1 🍺</text>
+                </g>
+
+                <!-- 하단 점수판 -->
+                <rect x="58" y="160" width="68" height="20" rx="10" fill="#0b0d12" fill-opacity="0.75" stroke="#4dabf7" stroke-width="1.5" />
+                <text x="70" y="174" class="scene-chip">민수 🍶</text>
+                <text x="114" y="174.5" class="scene-num n-before">2</text>
+                <text x="114" y="174.5" class="scene-num n-after">3</text>
+                <rect x="198" y="160" width="68" height="20" rx="10" fill="#0b0d12" fill-opacity="0.75" stroke="#f783ac" stroke-width="1.5" />
+                <text x="210" y="174" class="scene-chip">지영 🍺</text>
+                <text x="254" y="174.5" class="scene-num n-before d2">1</text>
+                <text x="254" y="174.5" class="scene-num n-after d2">2</text>
+
+                <!-- 뷰파인더 -->
+                <g fill="none" stroke="#ffffff" stroke-opacity="0.45" stroke-width="2" stroke-linecap="round">
+                  <path d="M12 26v-14h14M294 12h14v14M308 164v14h-14M26 178h-14v-14" />
+                </g>
+                <rect x="22" y="18" width="62" height="16" rx="8" fill="#000000" fill-opacity="0.45" />
+                <circle class="rec" cx="31" cy="26" r="3.2" fill="#ff6b6b" />
+                <text x="38" y="29.5" class="scene-hud">AI 인식 중</text>
+              </g>
+            </svg>
+          </div>
+
+          <ul class="features">
+            <li><span aria-hidden="true">🍶🍺</span>소주·맥주<br />자동 구분</li>
+            <li><span aria-hidden="true">🔄</span>등진 자리도<br />카운트</li>
+            <li><span aria-hidden="true">🔒</span>영상은<br />저장 안 함</li>
+          </ul>
+        </div>
+
+        <div class="intro-main">
+          <button id="btn-resume" class="resume" hidden>이어서 하기</button>
+          <button id="btn-start-front" class="cta">
+            <span class="cta-icon" aria-hidden="true">📷</span>
+            <span class="cta-text">전면 카메라로 시작<small>화면이 사람들 쪽을 향해요 · 추천</small></span>
+            <span class="cta-arrow" aria-hidden="true">›</span>
+          </button>
+          <div class="alt-buttons">
+            <button id="btn-start-back" class="alt"><span aria-hidden="true">🔁</span> 후면 카메라</button>
+            <label class="button alt file"><span aria-hidden="true">🎞️</span> 영상으로 테스트
+              <input id="file-input" type="file" accept="video/*" hidden />
+            </label>
+          </div>
+
+          <p id="ios-tip" class="tip" hidden>📱 아이폰은 Safari 주소창 때문에 화면이 꽉 차지 않아요. <b>공유 버튼 → 홈 화면에 추가</b>로 설치해서 열면 가로로 돌렸을 때 화면 전체를 써요.</p>
+
+          <ol class="howto">
+            <li>
+              <span class="num">1</span>
+              <div><b>폰 세우기</b><span>테이블 끝에 세워서 모두의 얼굴이 보이게 놓아 주세요. 가로를 추천해요.</span></div>
+            </li>
+            <li>
+              <span class="num">2</span>
+              <div><b>얼굴로 자리 등록</b><span>AI가 얼굴을 한 번 보고 각자의 자리를 기억해요. 등진 사람도 이때 한 번 뒤돌아 봐 주세요.</span></div>
+            </li>
+            <li>
+              <span class="num">3</span>
+              <div><b>빈 잔 1초 보여주기</b><span>얼굴과 빈 잔이 함께 보이게 가슴 높이로 들면 +1. 잔 크기로 🍶·🍺를 구분해요.</span></div>
+            </li>
+          </ol>
+
+          <details class="more">
+            <summary>이런 것도 돼요</summary>
+            <ul>
+              <li><span aria-hidden="true">🚻</span><span>화장실에 다녀와도 괜찮아요. 얼굴이 아니라 <b>자리 위치</b>로 사람을 구분해요.</span></li>
+              <li><span aria-hidden="true">🔄</span><span>등지고 앉은 사람은 뒤돌아서, 옆모습만 보이는 사람은 고개를 돌려서 <b>얼굴과 잔을 함께</b> 보여주면 세요.</span></li>
+              <li><span aria-hidden="true">↩️</span><span>잘못 세었으면 기록에서 바로 취소하거나 소주↔맥주로 바꿀 수 있어요.</span></li>
+              <li><span aria-hidden="true">🔁</span><span>폰을 세로↔가로로 돌려도 이름과 잔 수가 그대로 따라가요.</span></li>
+            </ul>
+          </details>
+
+          <footer class="intro-foot">
+            <p>🔒 영상은 서버로 전송·저장되지 않고 이 기기 안에서만 분석돼요. 얼굴은 자리 위치를 잡는 데만 쓰고 얼굴 특징(생체정보)은 저장하지 않아요.</p>
+            <p>음주 페이스 확인용이에요. 과음은 건강에 해로워요.</p>
+          </footer>
+        </div>
       </div>
-
-      <p id="ios-tip" class="note small" hidden>📱 아이폰은 Safari 주소창 때문에 화면이 꽉 차지 않아요. <b>공유 버튼 → 홈 화면에 추가</b>로 설치해서 열면 가로로 돌렸을 때 화면 전체를 써요.</p>
-
-      <p class="privacy">🔒 영상은 서버로 전송·저장되지 않고 이 기기 안에서만 분석돼요. 얼굴은 자리 위치를 잡는 데만 쓰고 얼굴 특징(생체정보)은 저장하지 않아요.</p>
-      <p class="privacy">음주 페이스 확인용이에요. 과음은 건강에 해로워요. 🙂</p>
     </div>
   </section>
 
   <!-- 로딩 / 오류 -->
   <section id="screen-loading" class="screen" hidden>
-    <div class="card center">
-      <div class="spinner" aria-hidden="true"></div>
-      <p id="loading-text">불러오는 중…</p>
-      <p class="small muted">처음 한 번은 AI 모델(약 6MB)을 내려받느라 시간이 걸려요.</p>
+    <div class="screen-inner">
+      <div class="status-card">
+        <svg class="loader-glass" viewBox="0 0 80 100" aria-hidden="true">
+          <defs>
+            <clipPath id="lg-clip"><path d="M17 22h46l-5.5 60a8 8 0 0 1-8 7.2h-19a8 8 0 0 1-8-7.2z" /></clipPath>
+          </defs>
+          <g clip-path="url(#lg-clip)">
+            <g class="liquid">
+              <rect x="0" y="40" width="80" height="70" fill="#fab005" />
+              <path d="M0 40q10-5 20 0t20 0 20 0 20 0v6H0z" fill="#ffe066" />
+            </g>
+            <circle class="bubble b1" cx="32" cy="84" r="2" fill="#fff9db" />
+            <circle class="bubble b2" cx="46" cy="86" r="1.6" fill="#fff9db" />
+            <circle class="bubble b3" cx="39" cy="88" r="1.3" fill="#fff9db" />
+          </g>
+          <path d="M14 19h52l-6 64a10 10 0 0 1-10 9h-20a10 10 0 0 1-10-9z" fill="none" stroke="#f1f3f5" stroke-width="4" stroke-linejoin="round" />
+        </svg>
+        <p id="loading-text" class="status-title">불러오는 중…</p>
+        <p class="small muted">처음 한 번은 AI 모델(약 6MB)을 내려받느라 시간이 걸려요.</p>
+      </div>
     </div>
   </section>
 
   <section id="screen-error" class="screen" hidden>
-    <div class="card center">
-      <h2>😥 문제가 생겼어요</h2>
-      <p id="error-text"></p>
-      <button id="btn-error-back" class="primary">처음으로</button>
+    <div class="screen-inner">
+      <div class="status-card">
+        <div class="status-emoji" aria-hidden="true">😥</div>
+        <h2 class="status-title">문제가 생겼어요</h2>
+        <p id="error-text" class="muted"></p>
+        <button id="btn-error-back" class="cta compact"><span class="cta-text">처음으로</span></button>
+      </div>
     </div>
   </section>
 

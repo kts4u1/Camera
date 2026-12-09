@@ -1543,12 +1543,33 @@ function refreshResumeButton() {
   const seats = saved.counter.seats;
   const total = seats.reduce((n, s) => n + (s.count || 0), 0);
   els.btnResume.hidden = false;
-  els.btnResume.innerHTML = '';
-  els.btnResume.append(
-    document.createTextNode('이어서 하기'),
-    el('small', '', `${seats.length}명 · 총 ${total}잔 · ${timeText(saved.savedAt)} 저장`),
-  );
+  const text = el('span', 'cta-text', '이어서 하기');
+  text.append(el('small', '', `${seats.length}명 · 총 ${total}잔 · ${timeText(saved.savedAt)} 저장`));
+  const icon = el('span', 'cta-icon', '⏯️');
+  const arrow = el('span', 'cta-arrow', '›');
+  icon.setAttribute('aria-hidden', 'true');
+  arrow.setAttribute('aria-hidden', 'true');
+  els.btnResume.replaceChildren(icon, text, arrow);
 }
+
+// iOS 홈 화면 앱(standalone)에서는 화면 높이가 상태바 높이만큼 짧게 잡혀 아래에 빈 띠가 생기는 경우가 있어요.
+// 실제 화면 높이와 비교해서 모자란 만큼(= 상태바 높이일 때만) 전체 화면 요소들을 아래로 늘려 줘요.
+const viewportProbe = el('div', 'viewport-probe');
+document.body.append(viewportProbe);
+function fixStandaloneGap() {
+  let gap = 0;
+  if (navigator.standalone) {
+    const portrait = matchMedia('(orientation: portrait)').matches;
+    const full = portrait ? Math.max(screen.width, screen.height) : Math.min(screen.width, screen.height);
+    const missing = full - viewportProbe.offsetHeight;
+    const safeTop = parseFloat(getComputedStyle(viewportProbe).paddingTop) || 0;
+    if (safeTop > 0 && Math.abs(missing - safeTop) <= 4) gap = Math.round(missing);
+  }
+  document.documentElement.style.setProperty('--ios-gap', `${gap}px`);
+}
+fixStandaloneGap();
+window.addEventListener('resize', fixStandaloneGap);
+window.addEventListener('orientationchange', () => setTimeout(fixStandaloneGap, 300));
 
 // ───────────────────────── 초기화 ─────────────────────────
 
