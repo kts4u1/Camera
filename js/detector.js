@@ -11,6 +11,10 @@ import { makeTiles, nms, touchesInnerEdge } from './geometry.js';
 // 이 시간(ms) 안에 사물 인식 1회가 끝나면 충분히 빠르다고 보고 다른 실행 방식은 시험하지 않음
 const FAST_ENOUGH_MS = 60;
 
+/** 잠깐 쉬어서 밀린 터치·입력을 먼저 처리하게 함 */
+export const yieldToUI = () =>
+  globalThis.scheduler?.yield ? globalThis.scheduler.yield() : new Promise((resolve) => setTimeout(resolve, 0));
+
 async function createPair(mp, fileset, delegate, objectModel, log) {
   let face;
   let faceModel = 'full';
@@ -182,19 +186,72 @@ export class Detectors {
   /** 얼굴 인식 (원본 픽셀 좌표). */
   detectFaces(source, W, H, grids, minScore = 0.5) {
     const t0 = performance.now();
-    const raw = this._runTiled(this.face, source, W, H, grids, 640).filter((d) => d.score >= minScore);
-    const faces = nms(raw, { iouThreshold: 0.3, containThreshold: 0.6 })
-      // 아주 작은 얼굴(오인식 가능성 높음) 제외
-      .filter((f) => f.w >= W * 0.012);
+    const raw = this._runTiled(this.face, source, W, H, grids, 640);
+    const faces = this.finishFaces(raw, W, minScore);
     this.lastMs.face = performance.now() - t0;
     return faces;
+  }
+
+  // ── 조각을 하나씩 나눠 돌릴 때 쓰는 함수들 (여러 프레임에 걸쳐 조금씩 분석해서 화면이 멈추지 않게) ──
+
+  /** 화면 전체를 격자로 나눈 조각 목록 */
+  gridTiles(W, H, grids) {
+    return grids.flatMap(([cols, rows]) => makeTiles(W, H, cols, rows, 0.15));
+  }
+
+  /** 지정한 구역(픽셀 좌표)들의 조각 목록 */
+  zoneTiles(zones, W, H) {
+    return zonesToTiles(zones, W, H);
+  }
+
+  /** 조각 하나만 얼굴 인식 (걸러내기 전 결과). */
+  facesOnTile(source, tile) {
+    return this._runOnTiles(this.face, source, [tile], 640);
+  }
+
+  /** 조각 하나만 잔 인식 (합치기 전 결과). */
+  cupsOnTile(source, tile) {
+    return this._runOnTiles(this.obj, source, [tile], 640);
+  }
+
+  /** 조각별 잔 인식 결과를 합침 */
+  finishCups(raw) {
+    return nms(raw, { iouThreshold: 0.45, containThreshold: 0.75 });
+  }
+
+  /** 구역별 얼굴 인식 결과를 합침 (아주 작은 얼굴도 남김) */
+  finishZoneFaces(raw, minScore = 0.5) {
+    return nms(raw.filter((d) => d.score >= minScore), { iouThreshold: 0.3, containThreshold: 0.6 });
+  }
+
+  /** 조각별 결과를 합쳐 최종 얼굴 목록으로. */
+  finishFaces(raw, W, minScore = 0.5) {
+    return nms(raw.filter((d) => d.score >= minScore), { iouThreshold: 0.3, containThreshold: 0.6 })
+      // 아주 작은 얼굴(오인식 가능성 높음) 제외
+      .filter((f) => f.w >= W * 0.012);
+  }
+
+  /**
+   * detectFaces 와 같지만 조각 하나를 볼 때마다 잠깐 쉬어서, 오래 걸려도 그사이 터치·입력이 처리되게 합니다.
+   * (버튼으로 직접 실행하는 자리 등록·위치 맞추기용)
+   */
+  async detectFacesYielding(source, W, H, grids, minScore = 0.5, onProgress) {
+    const tiles = this.gridTiles(W, H, grids);
+    const raw = [];
+    for (let i = 0; i < tiles.length; i++) {
+      // 도중에 화면 방향이 바뀌어 영상 크기가 달라졌으면 그만둠
+      if (source.videoWidth && (source.videoWidth !== W || source.videoHeight !== H)) return [];
+      raw.push(...this.facesOnTile(source, tiles[i]));
+      onProgress?.(i + 1, tiles.length);
+      await yieldToUI();
+    }
+    return this.finishFaces(raw, W, minScore);
   }
 
   /** 잔 인식: 화면 전체를 격자로 (원본 픽셀 좌표). */
   detectCups(source, W, H, grids) {
     const t0 = performance.now();
-    const raw = this._runTiled(this.obj, source, W, H, grids, 640);
-    const cups = nms(raw, { iouThreshold: 0.45, containThreshold: 0.75 });
+    const cups = this.finishCups(this._runTiled(this.obj, source, W, H, grids, 640));
     this.lastMs.cups = performance.now() - t0;
     return cups;
   }
@@ -205,8 +262,7 @@ export class Detectors {
    */
   detectCupsInZones(source, W, H, zones) {
     const t0 = performance.now();
-    const raw = this._runOnTiles(this.obj, source, zonesToTiles(zones, W, H), 640);
-    const cups = nms(raw, { iouThreshold: 0.45, containThreshold: 0.75 });
+    const cups = this.finishCups(this._runOnTiles(this.obj, source, zonesToTiles(zones, W, H), 640));
     this.lastMs.cups = performance.now() - t0;
     return cups;
   }
@@ -216,8 +272,7 @@ export class Detectors {
    * 잔을 든 자리의 얼굴이 카메라 쪽을 보는지 빠르게 확인할 때 씁니다.
    */
   detectFacesInZones(source, W, H, zones, minScore = 0.5) {
-    const raw = this._runOnTiles(this.face, source, zonesToTiles(zones, W, H), 640).filter((d) => d.score >= minScore);
-    return nms(raw, { iouThreshold: 0.3, containThreshold: 0.6 });
+    return this.finishZoneFaces(this._runOnTiles(this.face, source, zonesToTiles(zones, W, H), 640), minScore);
   }
 
   close() {

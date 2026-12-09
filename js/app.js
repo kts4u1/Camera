@@ -83,6 +83,10 @@ const state = {
   loopRunning: false,
   busy: false,
   lastInferAt: 0,
+  nextInferAt: 0, // 다음 분석을 시작해도 되는 시각 (scheduleNext 참고)
+  quietUntil: 0, // 화면을 만지거나 입력하는 중이면 이 시각까지 분석을 쉼
+  faceJobs: {}, // 여러 프레임에 나눠 진행 중인 얼굴 인식 (stepFaceJob 참고)
+  countJob: null, // 여러 프레임에 나눠 진행 중인 카운트용 분석 (startCountJob 참고)
   lastFaceAt: 0,
   inferMs: 0,
   measuredFps: 0,
@@ -137,6 +141,8 @@ function clearSession() {
 
 function setMode(mode) {
   state.mode = mode;
+  state.faceJobs = {};
+  state.countJob = null;
   document.body.dataset.mode = mode;
   els.intro.hidden = mode !== 'intro';
   els.loading.hidden = mode !== 'loading';
@@ -371,12 +377,6 @@ function seatZonesPx(H) {
   );
 }
 
-function detectFacesUnits(grids, minScore = 0.5) {
-  const v = els.video;
-  const H = v.videoHeight;
-  return state.detectors.detectFaces(v, v.videoWidth, H, grids, minScore).map((b) => toUnits(b, H));
-}
-
 // ───────────────────────── 시작 ─────────────────────────
 
 function unlockAudio() {
@@ -430,6 +430,48 @@ async function start(kind, opts = {}) {
 
 // ───────────────────────── 분석 루프 ─────────────────────────
 
+// 느린 폰에서는 인식 한 번이 다음 인식 시각보다 오래 걸려서 인식이 쉬지 않고 이어지고,
+// 그사이 터치·글자 입력이 처리되지 못해 화면이 멈춘 것처럼 보였어요. 그래서
+//  1) 인식이 끝나면 걸린 시간에 비례해 쉬고 (scheduleNext)
+//  2) 얼굴·잔 인식을 조각 단위로 여러 프레임에 나눠 돌리고 (stepFaceJob, stepCountJob)
+//  3) 화면을 만지거나 입력하는 동안은 잠깐 인식을 멈춰요 (bindUI 의 markActive)
+const IDLE_RATIO = { setup: 1, counting: 0.6 }; // 인식에 걸린 시간 × 이 값만큼은 꼭 쉼
+const MIN_IDLE_MS = 40;
+const FRAME_BUDGET_MS = 12; // 나눠 돌릴 때 한 프레임에 쓰는 시간
+const QUIET_MS = 450;
+const SETUP_PREVIEW_MS = 600;
+
+/** 다음 분석 시각: 정해진 간격을 지키되, 분석에 걸린 시간에 비례하는 쉬는 시간을 보장 */
+function scheduleNext(start, interval, work = performance.now() - start) {
+  const end = performance.now();
+  const rest = Math.max(MIN_IDLE_MS, work * (IDLE_RATIO[state.mode] ?? 1));
+  state.nextInferAt = Math.max(start + interval, end + rest);
+}
+
+/**
+ * 얼굴 인식을 조각 단위로 나눠 여러 프레임에 걸쳐 실행해요.
+ * 다 끝나면 { faces(단위 좌표), work, started } 를, 아직이면 null 을 돌려줘요.
+ */
+function stepFaceJob(key, grids, minScore) {
+  const v = els.video;
+  const W = v.videoWidth;
+  const H = v.videoHeight;
+  let job = state.faceJobs[key];
+  if (!job || job.W !== W || job.H !== H) {
+    job = { tiles: state.detectors.gridTiles(W, H, grids), i: 0, raw: [], W, H, work: 0, started: performance.now() };
+    state.faceJobs[key] = job;
+  }
+  const t0 = performance.now();
+  do {
+    job.raw.push(...state.detectors.facesOnTile(v, job.tiles[job.i++]));
+  } while (job.i < job.tiles.length && performance.now() - t0 < FRAME_BUDGET_MS);
+  job.work += performance.now() - t0;
+  if (job.i < job.tiles.length) return null;
+  state.faceJobs[key] = null;
+  const faces = state.detectors.finishFaces(job.raw, W, minScore).map((b) => toUnits(b, H));
+  return { faces, work: job.work, started: job.started };
+}
+
 function startLoop() {
   if (state.loopRunning) return;
   state.loopRunning = true;
@@ -455,6 +497,8 @@ function process(now) {
   const H = v.videoHeight;
   const s = state.settings;
 
+  if (now < state.quietUntil) return;
+
   if (state.reorient) {
     handleReorient(now);
     return;
@@ -462,55 +506,107 @@ function process(now) {
 
   if (state.mode === 'counting') {
     const interval = 1000 / s.fps;
-    if (now - state.lastInferAt < interval) return;
-    const dt = now - state.lastInferAt;
-    state.lastInferAt = now;
-    const t0 = performance.now();
-
-    // 잔을 들고 있는데 얼굴이 최근에 안 보인 자리(등진 사람 등)는 그 주변만 얼굴을 다시 확인
-    // → 뒤돌아보는 순간을 바로 잡아서 셈
-    const needFace = state.counter.seatsNeedingFace(now);
-    if (needFace.length) {
-      const zones = needFace.map((seat) => ({
-        x: (seat.cx - 1.6 * seat.fw) * H,
-        y: (seat.cy - 1.3 * seat.fh) * H,
-        w: 3.2 * seat.fw * H,
-        h: 2.9 * seat.fh * H,
-      }));
-      const faces = state.detectors.detectFacesInZones(v, W, H, zones, 0.45).map((b) => toUnits(b, H));
-      if (faces.length) state.counter.updateFaces(faces, now);
-    }
-
-    const rawCups =
-      s.cupPrecision === CUP_MODE_SEATS || !CUP_GRIDS[s.cupPrecision]
-        ? state.detectors.detectCupsInZones(v, W, H, seatZonesPx(H))
-        : state.detectors.detectCups(v, W, H, CUP_GRIDS[s.cupPrecision]);
-    const cups = rawCups.map((b) => toUnits(b, H));
-    state.cupDets = cups;
-    const res = state.counter.updateCups(cups, now);
-    state.tracks = res.tracks;
-    for (const ev of res.events) onAutoCount(ev);
-
-    if (now - state.lastFaceAt >= s.faceIntervalMs) {
-      state.lastFaceAt = now;
-      state.liveFaces = detectFacesUnits(FACE_GRIDS.periodic);
-      state.counter.updateFaces(state.liveFaces, now);
-      // '자리 비움' 상태가 바뀐 경우에만 점수판을 다시 그림 (+/− 누르는 중에 버튼이 바뀌지 않게)
-      const sig = state.counter.seats.map((st) => (seatVisible(st, now) ? 1 : 0)).join('');
-      if (sig !== state.presenceSig) {
-        state.presenceSig = sig;
-        renderScoreboard(now);
+    if (!state.countJob) {
+      if (now < state.nextInferAt) {
+        // 잔 인식을 쉬는 사이사이에 얼굴 위치 갱신을 조각 단위로 조금씩
+        if (now - state.lastFaceAt >= s.faceIntervalMs) stepPeriodicFaces(now);
+        return;
       }
+      state.countJob = startCountJob(now, W, H);
     }
-
-    state.inferMs = performance.now() - t0;
-    if (dt < 5000) state.measuredFps = state.measuredFps * 0.8 + (1000 / dt) * 0.2;
-    updateStatus();
+    const job = state.countJob;
+    if (job.W !== W || job.H !== H) {
+      state.countJob = null; // 도중에 영상 크기가 바뀜
+      return;
+    }
+    if (!stepJob(job)) return;
+    state.countJob = null;
+    finishCountJob(job, now, interval);
   } else if (state.mode === 'setup') {
-    // 얼굴 미리보기 (등록 전에 누가 잡히는지 보여주기)
-    if (now - state.lastFaceAt < 600) return;
-    state.lastFaceAt = now;
-    state.liveFaces = detectFacesUnits(FACE_GRIDS.periodic);
+    // 얼굴 미리보기 (등록 전에 누가 잡히는지 보여주기). 조각 단위로 나눠 돌려서 화면이 멈추지 않게 함
+    if (now < state.nextInferAt) return;
+    const res = stepFaceJob('preview', FACE_GRIDS.periodic, 0.5);
+    if (!res) return;
+    state.liveFaces = res.faces;
+    scheduleNext(res.started, SETUP_PREVIEW_MS, res.work);
+  }
+}
+
+/**
+ * 카운트용 분석 한 번을 조각 목록으로 준비:
+ *  - 잔을 들고 있는데 얼굴이 최근에 안 보인 자리(등진 사람 등)는 그 주변 얼굴 확인 → 뒤돌아보는 순간을 바로 잡아서 셈
+ *  - 자리별 '잔 보여주는 구역'(또는 화면 격자)의 잔 인식
+ */
+function startCountJob(now, W, H) {
+  const s = state.settings;
+  const d = state.detectors;
+  const dt = now - state.lastInferAt;
+  state.lastInferAt = now;
+  const steps = [];
+  const needFace = state.counter.seatsNeedingFace(now);
+  if (needFace.length) {
+    const zones = needFace.map((seat) => ({
+      x: (seat.cx - 1.6 * seat.fw) * H,
+      y: (seat.cy - 1.3 * seat.fh) * H,
+      w: 3.2 * seat.fw * H,
+      h: 2.9 * seat.fh * H,
+    }));
+    for (const tile of d.zoneTiles(zones, W, H)) steps.push({ kind: 'face', tile });
+  }
+  const cupTiles =
+    s.cupPrecision === CUP_MODE_SEATS || !CUP_GRIDS[s.cupPrecision]
+      ? d.zoneTiles(seatZonesPx(H), W, H)
+      : d.gridTiles(W, H, CUP_GRIDS[s.cupPrecision]);
+  for (const tile of cupTiles) steps.push({ kind: 'cup', tile });
+  return { steps, i: 0, faceRaw: [], cupRaw: [], W, H, dt, work: 0, started: performance.now() };
+}
+
+/** 조각을 한 프레임 분량(FRAME_BUDGET_MS)만 처리. 다 끝났으면 true */
+function stepJob(job) {
+  const v = els.video;
+  const d = state.detectors;
+  const t0 = performance.now();
+  while (job.i < job.steps.length) {
+    const step = job.steps[job.i++];
+    if (step.kind === 'face') job.faceRaw.push(...d.facesOnTile(v, step.tile));
+    else job.cupRaw.push(...d.cupsOnTile(v, step.tile));
+    if (performance.now() - t0 >= FRAME_BUDGET_MS) break;
+  }
+  job.work += performance.now() - t0;
+  return job.i >= job.steps.length;
+}
+
+function finishCountJob(job, now, interval) {
+  const d = state.detectors;
+  const H = job.H;
+  if (job.faceRaw.length) {
+    const faces = d.finishZoneFaces(job.faceRaw, 0.45).map((b) => toUnits(b, H));
+    if (faces.length) state.counter.updateFaces(faces, now);
+  }
+  const cups = d.finishCups(job.cupRaw).map((b) => toUnits(b, H));
+  state.cupDets = cups;
+  const res = state.counter.updateCups(cups, now);
+  state.tracks = res.tracks;
+  for (const ev of res.events) onAutoCount(ev);
+
+  state.inferMs = job.work;
+  scheduleNext(job.started, interval, job.work);
+  if (job.dt < 5000) state.measuredFps = state.measuredFps * 0.8 + (1000 / job.dt) * 0.2;
+  updateStatus();
+}
+
+/** 카운트 중 얼굴 위치 갱신 (자리 비움 표시, 얼굴이 카메라를 보는지 확인용) */
+function stepPeriodicFaces(now) {
+  const res = stepFaceJob('periodic', FACE_GRIDS.periodic, 0.5);
+  if (!res) return;
+  state.lastFaceAt = now;
+  state.liveFaces = res.faces;
+  state.counter.updateFaces(res.faces, now);
+  // '자리 비움' 상태가 바뀐 경우에만 점수판을 다시 그림 (+/− 누르는 중에 버튼이 바뀌지 않게)
+  const sig = state.counter.seats.map((st) => (seatVisible(st, now) ? 1 : 0)).join('');
+  if (sig !== state.presenceSig) {
+    state.presenceSig = sig;
+    renderScoreboard(now);
   }
 }
 
@@ -543,11 +639,14 @@ function onVideoResize() {
 
 function handleReorient(now) {
   const r = state.reorient;
-  // 폰을 돌리는 동안은 기다렸다가, 놓인 뒤 몇 번 시도
-  if (now - r.since < 1200 || now - r.lastTry < 700) return;
+  // 폰을 돌리는 동안은 기다렸다가, 놓인 뒤 몇 번 시도 (조각 단위로 나눠서)
+  if (now - r.since < 1200 || now < state.nextInferAt) return;
+  const res = stepFaceJob('reorient', FACE_GRIDS.register, 0.45);
+  if (!res) return;
+  scheduleNext(res.started, 700, res.work);
   r.lastTry = now;
   r.tries++;
-  const faces = detectFacesUnits(FACE_GRIDS.register, 0.45);
+  const faces = res.faces;
   state.liveFaces = faces;
   const total = state.counter.seats.length;
   if (state.counter.reassignByOrder(faces, now)) {
@@ -1205,25 +1304,50 @@ async function shareSummary() {
 
 const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
+/**
+ * 버튼을 '인식 중… 40%' 로 바꾸고 다른 등록 버튼은 잠근 채 fn 을 실행.
+ * fn 에는 진행률을 알리는 progress(done, total) 를 넘겨요.
+ */
 async function withButtonBusy(btn, text, fn) {
   const prev = btn.textContent;
+  const others = [els.btnDetect, els.btnRecalibrate, els.btnSetupDone, els.btnClearSeats].filter((b) => b !== btn);
+  const othersDisabled = others.map((b) => b.disabled);
   btn.disabled = true;
   btn.textContent = text;
+  for (const b of others) b.disabled = true;
   state.busy = true;
+  state.faceJobs = {};
+  state.countJob = null;
   await nextFrame();
   try {
-    await fn();
+    await fn((done, total) => {
+      btn.textContent = `${text} ${Math.round((100 * done) / total)}%`;
+    });
+  } catch (err) {
+    console.error(err);
+    toast('얼굴 인식 중 문제가 생겼어요. 다시 눌러 주세요');
   } finally {
     state.busy = false;
     btn.disabled = false;
     btn.textContent = prev;
+    others.forEach((b, i) => {
+      b.disabled = othersDisabled[i];
+    });
   }
 }
 
+/** 버튼으로 직접 실행하는 얼굴 인식: 조각마다 잠깐씩 쉬어서 오래 걸려도 화면이 멈추지 않음 */
+async function detectFacesUnitsYielding(grids, minScore, onProgress) {
+  const v = els.video;
+  const H = v.videoHeight;
+  const faces = await state.detectors.detectFacesYielding(v, v.videoWidth, H, grids, minScore, onProgress);
+  return faces.map((b) => toUnits(b, H));
+}
+
 async function onDetectFaces() {
-  if (!state.detectors || !els.video.videoWidth) return;
-  await withButtonBusy(els.btnDetect, '인식 중…', () => {
-    const faces = detectFacesUnits(FACE_GRIDS.register, 0.45);
+  if (!state.detectors || !els.video.videoWidth || state.busy) return;
+  await withButtonBusy(els.btnDetect, '인식 중…', async (progress) => {
+    const faces = await detectFacesUnitsYielding(FACE_GRIDS.register, 0.45, progress);
     state.liveFaces = faces;
     if (!faces.length) {
       toast('얼굴을 못 찾았어요 😥');
@@ -1247,9 +1371,9 @@ async function onDetectFaces() {
 }
 
 async function onRecalibrate() {
-  if (!state.detectors || !els.video.videoWidth) return;
-  await withButtonBusy(els.btnRecalibrate, '맞추는 중…', () => {
-    const faces = detectFacesUnits(FACE_GRIDS.register, 0.45);
+  if (!state.detectors || !els.video.videoWidth || state.busy) return;
+  await withButtonBusy(els.btnRecalibrate, '맞추는 중…', async (progress) => {
+    const faces = await detectFacesUnitsYielding(FACE_GRIDS.register, 0.45, progress);
     state.liveFaces = faces;
     if (state.reorderNeeded) {
       // 화면 방향이 바뀐 뒤라 예전 위치와 비교할 수 없음 → 왼쪽부터 순서대로 짝지음
@@ -1441,6 +1565,13 @@ function syncFullscreenButton() {
 // ───────────────────────── 이벤트 연결 ─────────────────────────
 
 function bindUI() {
+  // 화면을 만지거나 글자를 입력하는 동안은 인식을 잠깐 쉬어서 반응이 밀리지 않게 함
+  const markActive = () => {
+    state.quietUntil = performance.now() + QUIET_MS;
+  };
+  for (const type of ['pointerdown', 'keydown', 'input', 'focusin']) {
+    document.addEventListener(type, markActive, { capture: true, passive: true });
+  }
   $('#btn-start-front').addEventListener('click', () => {
     if (!confirmFresh()) return;
     autoFullscreen();
