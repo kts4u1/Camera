@@ -456,6 +456,32 @@ test('카운트 시작 때부터 있던 잔처럼 보이는 물체(옷깃 등 �
   assert.equal(B.count, 1);
 });
 
+test('느린 기기에서 첫 분석이 늦게 끝나도, 첫 분석에 보인 물체는 고정된 물체로 봄', () => {
+  const { counter, B } = setup();
+  counter.startCounting(0);
+  // 첫 분석이 카운트 시작 2초 뒤에야 끝남 (1초에 한 번 분석)
+  for (let t = 2000; t <= 8000; t += 1000) {
+    counter.updateFaces([seatFace(B)], t);
+    counter.updateCups([RAISED_B], t);
+  }
+  assert.equal(B.count, 0);
+});
+
+test('잔을 드는 중(움직이는 중)인 자리도 미리 얼굴 확인 대상', () => {
+  const { counter, A, B, C } = setup();
+  // 테이블에서 얼굴 옆으로 크게 움직이는 잔
+  run(counter, 0, 166, (t) => [t === 0 ? TABLE_B : RAISED_B], { faces: [A, C] });
+  assert.equal(counter.tracks[0]?.state, 'moving');
+  assert.deepEqual(counter.seatsNeedingFace().map((s) => s.id), [B.id]);
+});
+
+test('잔 인식 결과만으로 잔이 들린 자리를 알려줌 (같은 분석 안에서 얼굴을 바로 확인하려고)', () => {
+  const { counter, B } = setup();
+  assert.deepEqual(counter.seatsWithRaisedCups([RAISED_B], 0).map((s) => s.id), [B.id]);
+  assert.deepEqual(counter.seatsWithRaisedCups([TABLE_B], 0), []);
+  assert.deepEqual(counter.seatsWithRaisedCups([{ ...RAISED_B, score: 0.1 }], 0), []);
+});
+
 test('점수가 낮아 안 세던 물체가 한 자리에 오래 있다가 점수가 올라가도 세지 않음', () => {
   const { counter, B } = setup();
   run(counter, 0, 5000, [{ ...RAISED_B, score: 0.2 }]); // 기준(0.3) 미만으로 계속 보임
@@ -516,6 +542,38 @@ test('카메라를 보다가 고개를 돌리면 인증 시간이 처음부터 �
   assert.equal(e3.length, 1);
 });
 
+test('돌아보는 순간 얼굴이 한 번 안 잡혀도, 그동안 잔을 들고 있던 시간은 인정 (느린 기기)', () => {
+  const { counter, B } = setup();
+  // 1.2초에 한 번 분석. 첫 분석에서는 얼굴이 안 잡히고(돌아보는 중), 다음 분석에서 카메라를 보는 얼굴이 잡힘
+  counter.updateFaces([], 0);
+  counter.updateCups([RAISED_B], 0);
+  assert.equal(B.count, 0, '얼굴이 확인되기 전에는 세지 않음');
+  counter.updateFaces([seatFace(B)], 1200);
+  counter.updateCups([RAISED_B], 1200);
+  assert.equal(B.count, 1);
+});
+
+test('고개를 돌린 얼굴이 보이는 동안 든 시간은 인정하지 않음 (느린 기기)', () => {
+  const { counter, B } = setup();
+  counter.updateFaces([{ ...seatFace(B), yaw: 0.9 }], 0);
+  counter.updateCups([RAISED_B], 0);
+  counter.updateFaces([{ ...seatFace(B), yaw: 0 }], 1200);
+  counter.updateCups([RAISED_B], 1200);
+  assert.equal(B.count, 0, '카메라를 본 지 얼마 안 됨');
+  counter.updateFaces([{ ...seatFace(B), yaw: 0 }], 2400);
+  counter.updateCups([RAISED_B], 2400);
+  assert.equal(B.count, 1);
+});
+
+test('등진 채 잔을 들고 있다가 뒤돌아 카메라를 보면 바로 셈', () => {
+  const { counter, B } = setup();
+  counter.setTurned(B.id, true);
+  run(counter, 0, 3000, [RAISED_B], { faces: [] }); // 얼굴이 안 보임 (등짐)
+  assert.equal(B.count, 0);
+  run(counter, 3166, 3500, [RAISED_B]); // 뒤돌아 봄
+  assert.equal(B.count, 1);
+});
+
 test('얼굴 인식이 한 번씩 얼굴을 놓쳐도 카메라를 보는 중으로 봐 줌', () => {
   const { counter, B } = setup();
   let n = 0;
@@ -532,8 +590,59 @@ test('카운트 시작 때 들고 있던 잔도, 내려놨다가 다시 들면 �
   run(counter, 0, 3000, [RAISED_B]); // 시작할 때부터 들고 있음 → 무시
   assert.equal(B.count, 0);
   run(counter, 3166, 12_000, [TABLE_B]); // 내려놓고 한동안(6초 넘게) 그 자리에서 사라짐
-  run(counter, 12_166, 14_000, [RAISED_B]); // 같은 자리에 다시 듦
+  run(counter, 12_166, 14_000, [cup(1.01, 0.43)]); // 비슷한 자리에 다시 듦 (손으로 들면 정확히 같은 위치는 아님)
   assert.equal(B.count, 1);
+});
+
+test('카운트 시작 때 또렷하게 보이던 잔은 정확히 같은 위치에 다시 들어도 셈', () => {
+  const { counter, B } = setup();
+  counter.startCounting(0);
+  run(counter, 0, 3000, [RAISED_B]);
+  run(counter, 3166, 12_000, []);
+  run(counter, 12_166, 14_000, [RAISED_B]);
+  assert.equal(B.count, 1);
+});
+
+test('오래(6초 넘게) 끊겼다가 거의 같은 위치에 다시 나타나는 고정 물체도 계속 무시', () => {
+  const { counter, B } = setup();
+  counter.startCounting(0);
+  run(counter, 0, 3000, [{ ...RAISED_B, score: 0.2 }]); // 시작 때부터 있던 오인식 (점수 낮음)
+  run(counter, 3166, 12_000, []); // 9초 동안 인식이 끊김
+  // 같은 자리에 점수가 높게 다시 잡힘
+  const events = run(counter, 12_166, 15_000, [{ ...RAISED_B, x: RAISED_B.x + 0.002, score: 0.48 }]);
+  assert.equal(events.length, 0);
+  assert.equal(B.count, 0);
+});
+
+test('입에 대고 오래 마신 뒤 천천히 내려 가슴 앞에서 보여줘도 셈 (분석이 빠른 기기)', () => {
+  const { counter, B } = setup();
+  const MOUTH_B = cup(0.9, 0.36);
+  run(counter, 0, 4500, [MOUTH_B]); // 4.5초 동안 마심
+  const t0 = 4666;
+  const glide = FRAME_MS * 10; // 1.7초에 걸쳐 입에서 가슴 앞으로 천천히
+  run(counter, t0, t0 + glide, (t) => {
+    const k = Math.min(1, (t - t0) / glide);
+    return [cup(0.9 + 0.1 * k, 0.36 + 0.06 * k)];
+  });
+  run(counter, t0 + glide + FRAME_MS, t0 + glide + 1500, [RAISED_B]);
+  assert.equal(B.count, 1);
+});
+
+test('카메라를 안 보고 잔을 오래 들고 있다가 카메라를 보면 셈', () => {
+  const { counter, B } = setup();
+  run(counter, 0, 6000, [RAISED_B], { yaw: 0.8 }); // 6초 동안 잔을 든 채 옆 사람과 이야기
+  assert.equal(B.count, 0);
+  run(counter, 6166, 7500, [RAISED_B], { yaw: 0 });
+  assert.equal(B.count, 1);
+});
+
+test('세어진 잔은 오래 들고 있었어도, 내려놨다가 같은 자리에 다시 들면 또 셈', () => {
+  const { counter, B } = setup();
+  run(counter, 0, 6000, [RAISED_B]); // 세어진 뒤에도 6초 동안 들고 있음
+  assert.equal(B.count, 1);
+  run(counter, 6166, 14_000, []);
+  run(counter, 14_166, 16_000, [RAISED_B]);
+  assert.equal(B.count, 2);
 });
 
 test('잠깐(몇 초) 사라졌다 다시 나타나는 고정 물체는 계속 무시', () => {

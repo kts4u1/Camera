@@ -527,6 +527,16 @@ function process(now) {
       return;
     }
     if (!stepJob(job)) return;
+    // 잔이 새로 들린 자리는 같은 분석 안에서 얼굴(카메라를 보는지)도 바로 확인
+    if (!job.extraFacesAdded) {
+      job.extraFacesAdded = true;
+      const cups = state.detectors.finishCups(job.cupRaw).map((b) => toUnits(b, H));
+      const extra = state.counter.seatsWithRaisedCups(cups, now).filter((seat) => !job.faceSeatIds.has(seat.id));
+      if (extra.length) {
+        for (const tile of state.detectors.zoneTiles(faceZonesPx(extra, H), W, H)) job.steps.push({ kind: 'face', tile });
+        return;
+      }
+    }
     state.countJob = null;
     finishCountJob(job, now, interval);
   } else if (state.mode === 'setup') {
@@ -551,21 +561,24 @@ function startCountJob(now, W, H) {
   state.lastInferAt = now;
   const steps = [];
   const needFace = state.counter.seatsNeedingFace(now);
-  if (needFace.length) {
-    const zones = needFace.map((seat) => ({
-      x: (seat.cx - 1.6 * seat.fw) * H,
-      y: (seat.cy - 1.3 * seat.fh) * H,
-      w: 3.2 * seat.fw * H,
-      h: 2.9 * seat.fh * H,
-    }));
-    for (const tile of d.zoneTiles(zones, W, H)) steps.push({ kind: 'face', tile });
-  }
+  for (const tile of d.zoneTiles(faceZonesPx(needFace, H), W, H)) steps.push({ kind: 'face', tile });
   const cupTiles =
     s.cupPrecision === CUP_MODE_SEATS || !CUP_GRIDS[s.cupPrecision]
       ? d.zoneTiles(seatZonesPx(H), W, H)
       : d.gridTiles(W, H, CUP_GRIDS[s.cupPrecision]);
   for (const tile of cupTiles) steps.push({ kind: 'cup', tile });
-  return { steps, i: 0, faceRaw: [], cupRaw: [], W, H, dt, work: 0, started: performance.now() };
+  const faceSeatIds = new Set(needFace.map((seat) => seat.id));
+  return { steps, i: 0, faceRaw: [], cupRaw: [], faceSeatIds, W, H, dt, work: 0, started: performance.now() };
+}
+
+/** 자리 주변 얼굴 확인 구역(픽셀 좌표): 고개를 돌리거나 뒤돌아봐도 얼굴이 들어오게 넉넉히 */
+function faceZonesPx(seats, H) {
+  return seats.map((seat) => ({
+    x: (seat.cx - 1.6 * seat.fw) * H,
+    y: (seat.cy - 1.3 * seat.fh) * H,
+    w: 3.2 * seat.fw * H,
+    h: 2.9 * seat.fh * H,
+  }));
 }
 
 /** 조각을 한 프레임 분량(FRAME_BUDGET_MS)만 처리. 다 끝났으면 true */
