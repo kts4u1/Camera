@@ -36,6 +36,7 @@
       <button id="btn-log" class="ghost" title="기록">📋<span class="label"> 기록</span></button>
       <button id="btn-fullscreen" class="ghost" title="전체 화면" hidden>⛶</button>
       <button id="btn-settings" class="ghost" title="설정">⚙️</button>
+      <button id="btn-finish" class="ghost finish" title="술자리 끝내기 (결과 보기)">🏁 끝내기</button>
     </nav>
   </header>
 
@@ -231,6 +232,42 @@
         <h2 class="status-title">문제가 생겼어요</h2>
         <p id="error-text" class="muted"></p>
         <button id="btn-error-back" class="cta compact"><span class="cta-text">처음으로</span></button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 끝내기: 오늘의 결과 -->
+  <section id="screen-result" class="screen" hidden>
+    <div class="screen-bg" aria-hidden="true">
+      <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+    </div>
+    <div class="screen-inner">
+      <div class="result-card">
+        <div class="status-emoji" aria-hidden="true">🏁</div>
+        <h2 class="status-title">오늘의 술자리</h2>
+        <p id="result-meta" class="small muted"></p>
+        <div id="result-total" class="result-total"></div>
+        <ul id="result-list" class="result-list"></ul>
+        <p class="result-care">💧 물 한 잔 마시고, 안전하게 귀가하세요 🚕</p>
+        <button id="btn-result-share" class="cta compact"><span class="cta-text">📤 결과 공유 / 복사</span></button>
+        <div class="alt-buttons">
+          <button id="btn-result-continue" class="alt">🍻 계속 마시기</button>
+          <button id="btn-result-new" class="alt">✨ 새 술자리</button>
+        </div>
+        <button id="btn-result-home" class="text-button">처음 화면으로</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 카메라가 꺼졌을 때 -->
+  <section id="screen-paused" class="screen" hidden>
+    <div class="screen-inner">
+      <div class="status-card">
+        <div class="status-emoji" aria-hidden="true">📷</div>
+        <h2 class="status-title">카메라가 꺼졌어요</h2>
+        <p id="paused-text" class="muted">지금까지 센 잔은 그대로 저장돼 있어요.</p>
+        <button id="btn-paused-resume" class="cta compact"><span class="cta-text">카메라 다시 켜고 계속하기</span></button>
+        <button id="btn-paused-finish" class="alt wide">🏁 끝내고 결과 보기</button>
       </div>
     </div>
   </section>

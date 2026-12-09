@@ -12,7 +12,8 @@
    pip download scikit-image --no-deps 로 받은 .whl 을 unzip 하면 들어 있습니다.)
 
 결과: scene.webm (영상 파일 모드용), scene.y4m (가짜 카메라용), scene.json (정답 위치),
-      scene_back.webm (카메라를 등지고 앉은 사람 장면, 아래 build_back 참고)
+      scene_back.webm (카메라를 등지고 앉은 사람 장면, 아래 build_back 참고),
+      scene_pan.webm (도중에 폰이 밀리는 장면, 아래 build_pan 참고)
 """
 
 import argparse
@@ -132,6 +133,7 @@ def build(face_path, cup_path, out_dir):
         check=True,
     )
     Image.open(os.path.join(tmp, f"f{int(4.5 * FPS):04d}.png")).save(os.path.join(out_dir, "scene_raised.png"))
+    build_pan(tmp, n, out_dir)
     shutil.rmtree(tmp)
 
     meta = {
@@ -142,6 +144,34 @@ def build(face_path, cup_path, out_dir):
     with open(os.path.join(out_dir, "scene.json"), "w") as f:
         json.dump(meta, f, indent=2)
     print("완료:", out_dir)
+
+
+# ───────── 폰이 움직이는 장면 (scene_pan.webm) ─────────
+# scene.webm 과 같은 장면인데, 0.4~0.9초에 폰이 밀려 화면 전체가 왼쪽 위로 옮겨 간 뒤 그대로 멈춤.
+# 움직이는 동안은 세지 않고, 멈춘 뒤 자리를 다시 맞춰서 그 뒤에 든 잔(3.5초~ 맥주, 8초~ 소주)을 제대로 세야 함.
+# (자리를 다시 맞춘 직후 1.5초 동안 보이는 '잔처럼 보이는 것'은 처음부터 있던 물체로 기록되므로, 그 뒤에 잔을 듦)
+PAN = (0.4, 0.9, -70, -15)  # (시작초, 끝초, 가로 이동 px, 세로 이동 px)
+
+
+def pan_offset(t):
+    t0, t1, dx, dy = PAN
+    k = min(1.0, max(0.0, (t - t0) / (t1 - t0)))
+    return int(round(dx * k)), int(round(dy * k))
+
+
+def build_pan(frames_dir, n, out_dir):
+    tmp = tempfile.mkdtemp()
+    for i in range(n):
+        src = Image.open(os.path.join(frames_dir, f"f{i:04d}.png"))
+        frame = Image.new("RGB", (W, H), (46, 38, 34))
+        frame.paste(src, pan_offset(i / FPS))
+        frame.save(os.path.join(tmp, f"f{i:04d}.png"))
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(FPS), "-i", os.path.join(tmp, "f%04d.png"),
+         "-c:v", "libvpx", "-b:v", "3M", "-pix_fmt", "yuv420p", os.path.join(out_dir, "scene_pan.webm")],
+        check=True,
+    )
+    shutil.rmtree(tmp)
 
 
 # ───────── 등지고 앉은 사람 장면 (scene_back.webm) ─────────

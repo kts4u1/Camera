@@ -3,6 +3,7 @@
 import { DrinkCounter, DRINKS, SOJU_GLASSES_PER_BOTTLE } from './counter.js';
 import { loadDetectors } from './detector.js';
 import { CUP_GRIDS, CUP_MODE_SEATS, FACE_GRIDS, DEFAULT_SETTINGS } from './config.js';
+import { MotionMeter, toGray } from './motion.js';
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -19,6 +20,12 @@ const els = {
   loadingText: $('#loading-text'),
   error: $('#screen-error'),
   errorText: $('#error-text'),
+  result: $('#screen-result'),
+  resultMeta: $('#result-meta'),
+  resultTotal: $('#result-total'),
+  resultList: $('#result-list'),
+  paused: $('#screen-paused'),
+  pausedText: $('#paused-text'),
   panelSetup: $('#panel-setup'),
   panelLog: $('#panel-log'),
   panelSettings: $('#panel-settings'),
@@ -65,7 +72,7 @@ function counterOptions(settings) {
 }
 
 const state = {
-  mode: 'intro', // intro | loading | setup | counting | error
+  mode: 'intro', // intro | loading | setup | counting | paused(카메라 꺼짐) | result(끝냄) | error
   source: null, // camera | file
   facing: 'user',
   mirrored: false,
@@ -98,6 +105,19 @@ const state = {
   wakeLock: null,
   audio: null,
   hintTimer: 0,
+  startedAt: null, // 술자리 시작 시각 (Date.now())
+  endedAt: null, // 끝내기를 누른 시각
+  motion: null, // 카메라 움직임 감지 (sampleMotion 참고)
+  motionEpisodes: 0, // 폰이 움직인 횟수 (자동 테스트·조정용)
+  camMoving: false, // 폰이 움직이는 중이면 잔을 세지 않음
+  motionBase: null, // 움직이기 전 자리 위치
+  motionAcc: null, // 움직이는 동안 화면이 밀린 거리 합계 { dx, dy, reliable } (단위 좌표)
+  realign: null, // 폰이 움직인 뒤(또는 카메라를 다시 켠 뒤) 자리를 다시 맞추는 중이면 { base, dx, dy, reliable, tries }
+  lastFrameAt: 0, // 카메라 영상이 마지막으로 들어온 시각 (멈춤 감지)
+  lastVideoTime: -1,
+  frameCbPending: false,
+  recovering: false, // 꺼진 카메라를 다시 켜는 중
+  restartOnVisible: false, // 화면이 꺼진 동안 카메라가 꺼짐 → 다시 보이면 자동으로 켬
 };
 state.counter = new DrinkCounter(counterOptions(state.settings));
 
@@ -115,7 +135,13 @@ function persist() {
   try {
     localStorage.setItem(
       SESSION_KEY,
-      JSON.stringify({ savedAt: Date.now(), facing: state.facing, counter: state.counter.toJSON() }),
+      JSON.stringify({
+        savedAt: Date.now(),
+        facing: state.facing,
+        startedAt: state.startedAt,
+        endedAt: state.endedAt,
+        counter: state.counter.toJSON(),
+      }),
     );
   } catch {
     /* 무시 */
@@ -152,13 +178,22 @@ function setMode(mode) {
   els.intro.hidden = mode !== 'intro';
   els.loading.hidden = mode !== 'loading';
   els.error.hidden = mode !== 'error';
+  els.result.hidden = mode !== 'result';
+  els.paused.hidden = mode !== 'paused';
+  state.motion?.meter.reset();
+  state.camMoving = false;
+  if (mode !== 'counting') state.realign = null;
   if (mode !== 'counting') {
     state.tracks = [];
     state.cupDets = [];
     state.counter.tracks = [];
   }
   state.lastFaceAt = 0;
-  if (mode === 'counting') state.counter.startCounting(performance.now());
+  if (mode === 'counting') {
+    state.counter.startCounting(performance.now());
+    state.startedAt ??= Date.now();
+    state.endedAt = null;
+  }
   syncPanels();
   renderSeatList();
   renderScoreboard();
@@ -249,6 +284,8 @@ function toast(text, color) {
 function updateStatus() {
   let text = '';
   if (state.mode === 'setup') text = '자리 등록 중';
+  else if (state.mode === 'counting' && state.camMoving) text = '📱 폰 움직임 · 세기 멈춤';
+  else if (state.mode === 'counting' && state.realign) text = '자리 다시 맞추는 중';
   else if (state.mode === 'counting') {
     text = `분석 ${state.measuredFps.toFixed(0)}회/초 · ${Math.round(state.inferMs)}ms`;
     if (state.detectors) text += ` · ${state.detectors.delegate}`;
@@ -261,6 +298,7 @@ function updateStatus() {
 function stopSource() {
   state.stream?.getTracks().forEach((t) => t.stop());
   state.stream = null;
+  state.frameCbPending = false;
   state.videoDims = null;
   state.reorient = null;
   els.video.srcObject = null;
@@ -323,6 +361,13 @@ async function startCamera(facing) {
   state.stream = stream;
   state.source = 'camera';
   state.facing = facing;
+  // 화면을 끄거나 다른 앱으로 가는 등으로 카메라가 꺼지면 알아차리고 다시 켜거나 안내
+  const track = stream.getVideoTracks()[0];
+  track?.addEventListener('ended', () => {
+    if (state.stream === stream) onCameraLost();
+  });
+  state.lastFrameAt = performance.now();
+  state.frameCbPending = false;
   const reported = stream.getVideoTracks()[0]?.getSettings?.().facingMode;
   state.mirrored = (reported || facing) === 'user';
   els.video.srcObject = stream;
@@ -418,11 +463,14 @@ async function start(kind, opts = {}) {
   try {
     if (opts.resume) {
       state.counter = DrinkCounter.fromJSON(opts.resume.counter, counterOptions(state.settings));
+      state.startedAt = opts.resume.startedAt ?? null;
     } else {
       state.counter = new DrinkCounter(counterOptions(state.settings));
       state.thumbs.clear();
+      state.startedAt = null;
       clearSession();
     }
+    state.endedAt = null;
     if (kind === 'camera') await startCamera(opts.facing ?? 'user');
     else await startFile(opts.url);
     await ensureDetectors();
@@ -459,14 +507,20 @@ function scheduleNext(start, interval, work = performance.now() - start) {
  * 얼굴 인식을 조각 단위로 나눠 여러 프레임에 걸쳐 실행해요.
  * 다 끝나면 { faces(단위 좌표), work, started } 를, 아직이면 null 을 돌려줘요.
  */
-function stepFaceJob(key, grids, minScore) {
+/** zones(픽셀 좌표 구역)를 주면 화면 전체 대신 그 구역들만 봄 (빠름) */
+function stepFaceJob(key, grids, minScore, zones = null) {
   const v = els.video;
   const W = v.videoWidth;
   const H = v.videoHeight;
   let job = state.faceJobs[key];
   if (!job || job.W !== W || job.H !== H) {
-    job = { tiles: state.detectors.gridTiles(W, H, grids), i: 0, raw: [], W, H, work: 0, started: performance.now() };
+    const tiles = zones ? state.detectors.zoneTiles(zones, W, H) : state.detectors.gridTiles(W, H, grids);
+    job = { tiles, zoned: !!zones, i: 0, raw: [], W, H, work: 0, started: performance.now() };
     state.faceJobs[key] = job;
+  }
+  if (!job.tiles.length) {
+    state.faceJobs[key] = null;
+    return { faces: [], work: 0, started: job.started };
   }
   const t0 = performance.now();
   do {
@@ -475,8 +529,8 @@ function stepFaceJob(key, grids, minScore) {
   job.work += performance.now() - t0;
   if (job.i < job.tiles.length) return null;
   state.faceJobs[key] = null;
-  const faces = state.detectors.finishFaces(job.raw, W, minScore).map((b) => toUnits(b, H));
-  return { faces, work: job.work, started: job.started };
+  const found = job.zoned ? state.detectors.finishZoneFaces(job.raw, minScore) : state.detectors.finishFaces(job.raw, W, minScore);
+  return { faces: found.map((b) => toUnits(b, H)), work: job.work, started: job.started };
 }
 
 function startLoop() {
@@ -488,14 +542,132 @@ function startLoop() {
 function tick(now) {
   requestAnimationFrame(tick);
   const v = els.video;
+  watchCamera(now);
   if (v.readyState >= 2 && v.videoWidth && state.detectors && !state.busy) {
     try {
+      sampleMotion(now);
       process(now);
     } catch (err) {
       console.error(err);
     }
   }
   draw(now);
+}
+
+// ───────────────────────── 카메라 움직임 ─────────────────────────
+//
+// 폰을 손에 들고 돌리면 자리 구역에 온갖 물건이 지나가며 잔으로 잘못 잡히고, 자리 위치도 사람과 어긋나요.
+// 그래서 움직이는 동안은 잔을 세지 않고, 멈추면 자리를 다시 맞춘 뒤 다시 세요.
+
+const MOTION_SAMPLE_MS = 100;
+
+function sampleMotion(now) {
+  if (state.mode !== 'counting') return;
+  const v = els.video;
+  const W = v.videoWidth;
+  const H = v.videoHeight;
+  let m = state.motion;
+  if (!m || m.W !== W || m.H !== H) {
+    // 화면 비율 그대로 약 3600픽셀짜리 흑백 영상으로 줄여서 비교
+    const w = Math.max(16, Math.round(Math.sqrt((3600 * W) / H)));
+    const h = Math.max(16, Math.round(3600 / w));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    m = state.motion = {
+      W, H, w, h, canvas,
+      ctx: canvas.getContext('2d', { willReadFrequently: true }),
+      meter: new MotionMeter({ w, h }),
+      lastAt: 0,
+    };
+  }
+  if (now - m.lastAt < MOTION_SAMPLE_MS) return;
+  m.lastAt = now;
+  m.ctx.drawImage(v, 0, 0, m.w, m.h);
+  const r = m.meter.push(toGray(m.ctx.getImageData(0, 0, m.w, m.h).data, m.w, m.h), now);
+  if (r.started) onCameraMoveStart();
+  if (r.settled) onCameraSettled(r.settled, now);
+}
+
+function onCameraMoveStart() {
+  state.camMoving = true;
+  state.motionEpisodes++;
+  state.realign = null;
+  state.motionBase ??= state.counter.seatGeometry();
+  state.motionAcc ??= { dx: 0, dy: 0, reliable: true };
+  state.countJob = null;
+  state.counter.tracks = [];
+  state.tracks = [];
+  state.cupDets = [];
+  showHint('📱 폰이 움직이고 있어요 · 테이블에 세워 두면 자리를 다시 맞추고 다시 셀게요', 0);
+  updateStatus();
+}
+
+function onCameraSettled(ep, now) {
+  state.camMoving = false;
+  const m = state.motion;
+  const acc = state.motionAcc ?? { dx: 0, dy: 0, reliable: true };
+  // 작은 영상 픽셀 → 단위 좌표 (영상 세로 = 1)
+  acc.dx += (ep.dx * (m.W / m.w)) / m.H;
+  acc.dy += ep.dy / m.h;
+  acc.reliable &&= ep.reliable;
+  // 살짝 밀린 정도면 그만큼 자리를 옮기고 바로 다시 셈
+  if (acc.reliable && Math.hypot(acc.dx, acc.dy) < 0.3 * medianFaceWidth()) {
+    state.counter.shiftSeats(acc.dx, acc.dy);
+    state.motionBase = null;
+    state.motionAcc = null;
+    state.counter.startCounting(now); // 지금 보이는 '잔처럼 보이는 물건'은 처음부터 있던 것으로 기록
+    showModeHint();
+    updateStatus();
+    return;
+  }
+  state.realign = { base: state.motionBase, dx: acc.dx, dy: acc.dy, reliable: acc.reliable, tries: 0 };
+  showHint('자리를 다시 맞추는 중… 모두 카메라를 봐 주세요', 0);
+  updateStatus();
+}
+
+/** 폰이 움직인 뒤(또는 카메라를 다시 켠 뒤) 얼굴을 찾아 자리를 다시 맞춤. 못 맞추면 자리 등록 화면으로 */
+function handleRealign(now) {
+  const r = state.realign;
+  if (now < state.nextInferAt) return;
+  // 화면이 얼마나 밀렸는지 알면 처음에는 옮겨 간 자리 주변만 빠르게 확인, 안 되면 화면 전체
+  const guess =
+    r.reliable && r.tries === 0 && r.base
+      ? faceZonesPx(r.base.map((g) => ({ ...g, cx: g.cx + r.dx, cy: g.cy + r.dy })), els.video.videoHeight)
+      : null;
+  const res = stepFaceJob('realign', FACE_GRIDS.register, 0.45, guess);
+  if (!res) return;
+  scheduleNext(res.started, 700, res.work);
+  r.tries++;
+  const faces = res.faces;
+  state.liveFaces = faces;
+  const c = state.counter;
+  const ok =
+    (r.reliable && c.realign(faces, { base: r.base, dx: r.dx, dy: r.dy }, now)) ||
+    c.realign(faces, { base: r.base }, now) || // 폰을 원래 자리에 다시 둔 경우
+    c.reassignByOrder(faces, now);
+  if (ok) {
+    state.realign = null;
+    state.motionBase = null;
+    state.motionAcc = null;
+    c.startCounting(now);
+    state.nextInferAt = now; // 바로 다시 셈
+    persist();
+    toast('자리를 다시 맞췄어요');
+    showModeHint();
+    updateStatus();
+    return;
+  }
+  if (r.tries >= 4) {
+    state.motionBase = null;
+    state.motionAcc = null;
+    state.openPanel = null;
+    setMode('setup');
+    showHint(
+      `자리가 사람과 맞지 않아요 (지금 ${faces.length}/${c.seats.length}명 보임). 폰을 세워 두고 모두 카메라를 본 뒤 "📐 위치 맞추기"를 눌러 주세요.`,
+      0,
+    );
+  }
 }
 
 function process(now) {
@@ -512,6 +684,11 @@ function process(now) {
   }
 
   if (state.mode === 'counting') {
+    if (state.camMoving) return;
+    if (state.realign) {
+      handleRealign(now);
+      return;
+    }
     const interval = 1000 / s.fps;
     if (!state.countJob) {
       if (now < state.nextInferAt) {
@@ -1007,12 +1184,13 @@ function draw(now) {
     const seat = t.seatId ? state.counter.getSeat(t.seatId) : null;
     // 카메라를 안 보고 잔을 든 사람(건배 중 등)은 원도 문구도 띄우지 않음 → 카메라를 보며 잔을 든 사람만 안내
     const active = !!RANK[t.state] && (!t.seatId || bestBySeat.get(t.seatId) === t);
+    // 세지 않는 물체(테이블 위 잔, 잔처럼 보이는 물건 등)는 표시하지 않음 (조정용 표시를 켰을 때만 흐리게)
     if (!active) {
-      ctx.lineWidth = 1.5;
-      ctx.strokeStyle = 'rgba(255,255,255,0.35)';
-      roundRect(ctx, r.x, r.y, r.w, r.h, 6);
-      ctx.stroke();
       if (debug) {
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+        roundRect(ctx, r.x, r.y, r.w, r.h, 6);
+        ctx.stroke();
         ctx.fillStyle = 'rgba(255,255,255,0.8)';
         ctx.font = '11px sans-serif';
         const ratio = t.heightRatio != null ? ` ×${t.heightRatio.toFixed(2)}` : '';
@@ -1315,6 +1493,7 @@ function renderSeatPanel() {
 function summaryText() {
   const date = new Date().toLocaleDateString('ko-KR', { month: 'long', day: 'numeric', weekday: 'short' });
   const lines = [`🍶 잔 카운터 기록 (${date})`];
+  if (state.startedAt && state.endedAt) lines.push(`함께한 시간: ${durationText(state.endedAt - state.startedAt)}`);
   for (const seat of state.counter.seats) lines.push(`${seat.name}: ${drinkLong(seat.counts)}`);
   const t = state.counter.totals();
   lines.push(`합계: 소주 ${t.soju}잔${t.soju ? ` (${bottleText(t.soju)})` : ''} · 맥주 ${t.beer}잔`);
@@ -1553,6 +1732,158 @@ function newSession() {
   else syncPanels();
 }
 
+// ───────────────────────── 카메라 꺼짐 / 끝내기 ─────────────────────────
+//
+// 화면을 끄거나 다른 앱으로 갔다 오면 카메라가 꺼질 수 있어요. 그대로 두면 화면이 멈춘 채 아무것도 안 되므로,
+// 꺼진 걸 알아차리면 다시 켜 보고, 안 되면 '카메라 다시 켜기 / 끝내고 결과 보기'를 보여줘요.
+
+const STALL_MS = 4000;
+
+/** 카메라 영상이 계속 들어오는지 확인. 화면이 보이는 동안 몇 초간 새 장면이 없으면 꺼진 것으로 봄 */
+function watchCamera(now) {
+  const v = els.video;
+  if (state.source !== 'camera' || !state.stream) return;
+  if (v.requestVideoFrameCallback) {
+    if (!state.frameCbPending) {
+      state.frameCbPending = true;
+      v.requestVideoFrameCallback(() => {
+        state.frameCbPending = false;
+        state.lastFrameAt = performance.now();
+      });
+    }
+  } else if (v.currentTime !== state.lastVideoTime) {
+    state.lastVideoTime = v.currentTime;
+    state.lastFrameAt = now;
+  }
+  if (
+    (state.mode === 'setup' || state.mode === 'counting') &&
+    !state.busy &&
+    !state.recovering &&
+    document.visibilityState === 'visible' &&
+    now - state.lastFrameAt > STALL_MS
+  ) {
+    onCameraLost();
+  }
+}
+
+function onCameraLost() {
+  if (state.recovering || state.source !== 'camera') return;
+  if (state.mode !== 'setup' && state.mode !== 'counting') return;
+  persist();
+  if (document.visibilityState !== 'visible') {
+    state.restartOnVisible = true; // 화면이 다시 보이면 자동으로 켬
+    return;
+  }
+  restartCamera();
+}
+
+/** 카메라를 다시 켜고 하던 일(자리 등록/카운트)로 돌아감. 안 되면 '카메라가 꺼졌어요' 화면 */
+async function restartCamera({ fromUser = false } = {}) {
+  if (state.recovering) return;
+  state.recovering = true;
+  const live = state.mode === 'setup' || state.mode === 'counting';
+  const back = live ? state.mode : state.counter.seats.length ? 'counting' : 'setup';
+  setMode('loading');
+  setLoading('카메라 다시 켜는 중…');
+  try {
+    if (state.source === 'file') await playVideo();
+    else await startCamera(state.facing);
+    await ensureDetectors();
+    requestWakeLock();
+    startLoop();
+    state.endedAt = null;
+    if (back === 'counting' && state.counter.seats.length) {
+      setMode('counting');
+      // 폰이 그사이 움직였을 수 있으니 자리부터 확인
+      state.realign = { base: null, dx: 0, dy: 0, reliable: false, tries: 0 };
+      showHint('카메라를 다시 켰어요 · 자리를 확인하는 중… 모두 카메라를 봐 주세요', 0);
+      updateStatus();
+    } else {
+      setMode('setup');
+    }
+  } catch (err) {
+    if (state.source === 'camera') stopSource();
+    els.pausedText.textContent = fromUser && err?.message ? err.message : '지금까지 센 잔은 그대로 저장돼 있어요.';
+    setMode('paused');
+  } finally {
+    state.recovering = false;
+    state.lastFrameAt = performance.now();
+  }
+}
+
+/** 🏁 끝내기: 카메라를 끄고 오늘의 결과를 보여줌. 기록은 저장돼 있어 '계속 마시기'로 이어 갈 수 있음 */
+function finishSession() {
+  state.endedAt = Date.now();
+  state.startedAt ??= state.endedAt;
+  persist();
+  if (state.source === 'camera') stopSource();
+  else els.video.pause();
+  state.wakeLock?.release?.().catch?.(() => {});
+  state.wakeLock = null;
+  state.openPanel = null;
+  document.activeElement?.blur?.();
+  renderResult();
+  setMode('result');
+}
+
+function durationText(ms) {
+  const min = Math.max(1, Math.round(ms / 60_000));
+  const h = Math.floor(min / 60);
+  const m = min % 60;
+  return h ? `${h}시간${m ? ` ${m}분` : ''}` : `${m}분`;
+}
+
+function resultStat(icon, n, label) {
+  const d = el('div', 'result-stat');
+  d.append(el('span', 'icon', icon), el('b', '', String(n)), el('span', 'label', `${label} 잔`));
+  return d;
+}
+
+function renderResult() {
+  const c = state.counter;
+  const t = c.totals();
+  const date = new Date(state.endedAt ?? Date.now()).toLocaleDateString('ko-KR', {
+    month: 'long',
+    day: 'numeric',
+    weekday: 'short',
+  });
+  const meta = [date, `${c.seats.length}명`];
+  if (state.startedAt && state.endedAt) meta.push(durationText(state.endedAt - state.startedAt));
+  els.resultMeta.textContent = meta.join(' · ');
+  els.resultTotal.replaceChildren(
+    resultStat(DRINKS.soju.icon, t.soju, DRINKS.soju.label),
+    resultStat(DRINKS.beer.icon, t.beer, DRINKS.beer.label),
+  );
+  if (t.soju) els.resultTotal.append(el('p', 'result-bottles', `${bottleText(t.soju)} (1병 = ${SOJU_GLASSES_PER_BOTTLE}잔 기준)`));
+  els.resultList.replaceChildren();
+  for (const seat of c.seats) {
+    const li = el('li', 'result-row');
+    li.style.setProperty('--seat', seat.color);
+    li.append(
+      el('span', 'dot'),
+      el('span', 'name', seat.name),
+      el('span', 'n', `${DRINKS.soju.icon} ${seat.counts.soju}`),
+      el('span', 'n', `${DRINKS.beer.icon} ${seat.counts.beer}`),
+    );
+    els.resultList.append(li);
+  }
+  if (!c.seats.length) els.resultList.append(el('li', 'small muted', '등록된 자리가 없어요.'));
+}
+
+function continueSession() {
+  restartCamera({ fromUser: true });
+}
+
+function newSessionFromResult() {
+  if (state.counter.total() > 0 && !confirm('오늘 기록을 지우고 새 술자리를 시작할까요?\n먼저 "결과 공유 / 복사"로 남겨 두셔도 돼요.')) return;
+  start('camera', { facing: state.facing ?? 'user' });
+}
+
+function goHome() {
+  setMode('intro');
+  refreshResumeButton();
+}
+
 // ───────────────────────── 전체 화면 ─────────────────────────
 //
 // 폰을 가로로 돌렸을 때 주소창 없이 화면 전체를 쓰도록. 아이폰 Safari는 웹페이지 전체 화면을 지원하지 않아서
@@ -1691,10 +2022,33 @@ function bindUI() {
   });
   $('#btn-new-session').addEventListener('click', newSession);
 
+  $('#btn-finish').addEventListener('click', finishSession);
+  $('#btn-result-share').addEventListener('click', shareSummary);
+  $('#btn-result-continue').addEventListener('click', continueSession);
+  $('#btn-result-new').addEventListener('click', newSessionFromResult);
+  $('#btn-result-home').addEventListener('click', goHome);
+  $('#btn-paused-resume').addEventListener('click', () => restartCamera({ fromUser: true }));
+  $('#btn-paused-finish').addEventListener('click', finishSession);
+
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && (state.mode === 'setup' || state.mode === 'counting')) {
+    const live = state.mode === 'setup' || state.mode === 'counting';
+    if (document.visibilityState === 'visible') {
+      state.lastFrameAt = performance.now();
+      if (!live) return;
       requestWakeLock();
+      const track = state.stream?.getVideoTracks()[0];
+      if (state.source === 'camera' && (state.restartOnVisible || !track || track.readyState === 'ended')) {
+        state.restartOnVisible = false;
+        restartCamera();
+      } else {
+        els.video.play().catch(() => {});
+      }
+    } else if (live) {
+      persist();
     }
+  });
+  window.addEventListener('pagehide', () => {
+    if (state.mode === 'setup' || state.mode === 'counting') persist();
   });
 }
 

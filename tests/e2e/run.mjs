@@ -6,6 +6,7 @@
 //   3) Playwright 설치 (npm i -D playwright && npx playwright install chromium)
 // 실행:
 //   npm run test:e2e
+//   ONLY=CD npm run test:e2e   (일부 시나리오만)
 //
 // 시나리오
 //   A. 영상 파일 모드: 영상 1회 재생 동안 오른쪽 사람 맥주 1잔, 왼쪽 사람 소주 1잔, 가운데 0잔이어야 함
@@ -14,6 +15,9 @@
 //      양쪽 사람만 세어져야 함
 //   C. 카메라를 등지고 앉은 사람: 등록 때 한 번 뒤돌아보고(🔄 등짐 표시), 뒤돌아 얼굴과 잔을 함께 보여주면 +1,
 //      등진 채 잔만 들면 세지 않아야 함
+//   D. 도중에 폰이 밀림: 움직이는 동안은 세지 않고, 멈춘 뒤 자리를 다시 맞춰 그 뒤에 든 잔을 제대로 셈.
+//      🏁 끝내기 → 결과 화면 → 계속 마시기, 카메라가 꺼졌을 때 다시 켜기
+//   (A~C 의 영상은 폰이 가만히 있는 장면이라 '폰 움직임'으로 잘못 보면 안 됨)
 
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -31,7 +35,7 @@ const fixtures = join(here, 'fixtures');
 const out = join(here, 'out');
 mkdirSync(out, { recursive: true });
 
-for (const f of ['scene.webm', 'scene.y4m']) {
+for (const f of ['scene.webm', 'scene.y4m', 'scene_back.webm', 'scene_pan.webm']) {
   if (!existsSync(join(fixtures, f))) {
     console.error(`테스트 영상이 없어요: ${f}. tests/e2e/make_scene.py 로 먼저 만들어 주세요.`);
     process.exit(1);
@@ -107,9 +111,10 @@ const browser = await chromium.launch({
 });
 
 let failed = false;
+const run = (k) => !process.env.ONLY || process.env.ONLY.toUpperCase().includes(k);
 try {
   // ── A. 영상 파일 모드 ──
-  {
+  if (run('A')) {
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
     const page = await ctx.newPage();
     watch(page, 'file');
@@ -134,6 +139,7 @@ try {
     const info = await page.evaluate(() => document.querySelector('#engine-info').textContent);
     console.log('A. 영상 파일 모드 결과:', byDrink(seats), '|', info);
     console.log('   자동 판정:', (await autoEvents(page)).join(', '));
+    assert.equal(await page.evaluate(() => drinkcam.state.motionEpisodes), 0, '[A] 가만히 있는 영상을 폰 움직임으로 보면 안 됨');
     await page.click('#btn-log');
     await page.waitForTimeout(300);
     await page.screenshot({ path: join(out, 'file-3-log.png') });
@@ -173,7 +179,7 @@ try {
   }
 
   // ── B. 가짜 카메라 모드 (전면 카메라, 좌우반전) ──
-  {
+  if (run('B')) {
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
     const page = await ctx.newPage();
     watch(page, 'camera');
@@ -190,6 +196,7 @@ try {
     if (process.env.VERBOSE_EVENTS) console.log('before switch', Date.now() % 100000);
     console.log('B. 가짜 카메라 모드 결과:', byDrink(raw));
     console.log('   자동 판정:', (await autoEvents(page)).join(', '));
+    assert.equal(await page.evaluate(() => drinkcam.state.motionEpisodes), 0, '[B] 가만히 있는 카메라를 폰 움직임으로 보면 안 됨');
     // 전면 카메라는 좌우반전이라 화면 왼쪽 = 영상 속 오른쪽 사람(맥주잔), 화면 오른쪽 = 소주잔 든 사람
     const beerP = raw.find((s) => s.name === '왼쪽');
     const sojuP = raw.find((s) => s.name === '오른쪽');
@@ -224,7 +231,7 @@ try {
   }
 
   // ── C. 카메라를 등지고 앉은 사람 ──
-  {
+  if (run('C')) {
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
     const page = await ctx.newPage();
     watch(page, 'back');
@@ -277,6 +284,108 @@ try {
     }
     assert.deepEqual(byDrink(raw), { 왼쪽: '소주0·맥주0', 가운데: '소주0·맥주0', 오른쪽: '소주0·맥주1' });
     assert.ok(chip.includes('🔄'), '등진 자리는 점수판에 🔄 표시');
+    assert.equal(await page.evaluate(() => drinkcam.state.motionEpisodes), 0, '[C] 사람이 뒤도는 것을 폰 움직임으로 보면 안 됨');
+    await ctx.close();
+  }
+
+  // ── D. 도중에 폰이 밀림 + 끝내기 ──
+  if (run('D')) {
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+    const page = await ctx.newPage();
+    watch(page, 'pan');
+    await page.goto(`${BASE}/?local=1&video=/tests/e2e/fixtures/scene_pan.webm`);
+    await registerSeats(page, 'pan', {
+      beforeDetect: () =>
+        page.waitForFunction(
+          () => {
+            const v = document.querySelector('#video');
+            if (v.currentTime > 0.05 && v.currentTime < 0.35 && drinkcam.state.liveFaces.length >= 3) {
+              v.pause();
+              return true;
+            }
+            return false;
+          },
+          null,
+          { timeout: 60_000, polling: 50 },
+        ),
+      beforeStart: () =>
+        page.evaluate(async () => {
+          const v = document.querySelector('#video');
+          v.loop = false;
+          v.currentTime = 0;
+          await new Promise((r) => (v.seeking ? v.addEventListener('seeked', r, { once: true }) : r()));
+        }),
+    });
+    const before = await page.evaluate(() => drinkcam.counter.seats.map((s) => s.cx));
+    await page.evaluate(() => document.querySelector('#video').play());
+    await page.waitForFunction(() => drinkcam.state.motionEpisodes >= 1, null, { timeout: 20_000, polling: 50 });
+    await page.screenshot({ path: join(out, 'pan-1-moving.png') });
+    await page.waitForFunction(() => document.querySelector('#video').ended, null, { timeout: 40_000 });
+    await page.waitForTimeout(500);
+    const raw = await seatSummary(page);
+    const after = await page.evaluate(() => drinkcam.counter.seats.map((s) => s.cx));
+    const shift = after.map((x, i) => +(x - before[i]).toFixed(3));
+    console.log('D. 폰이 밀린 장면 결과:', byDrink(raw), '| 폰 움직임', await page.evaluate(() => drinkcam.state.motionEpisodes), '회 | 자리 이동', shift);
+    console.log('   자동 판정:', (await autoEvents(page)).join(', '));
+    assert.deepEqual(byDrink(raw), { 왼쪽: '소주1·맥주0', 가운데: '소주0·맥주0', 오른쪽: '소주0·맥주1' });
+    // 화면이 왼쪽으로 70px(= 영상 세로의 0.097) 밀렸으니 자리도 그만큼 따라가야 함
+    for (const d of shift) assert.ok(Math.abs(d + 0.097) < 0.04, `자리가 화면과 함께 옮겨져야 함 (${shift})`);
+
+    // 🏁 끝내기 → 결과 화면
+    await page.click('#btn-finish');
+    await page.waitForSelector('#screen-result:not([hidden])');
+    const rows = await page.locator('#result-list .result-row').allTextContents();
+    console.log('   결과 화면:', (await page.textContent('#result-total')).replace(/\s+/g, ' ').trim(), '|', rows.map((r) => r.replace(/\s+/g, ' ').trim()).join(' / '));
+    assert.equal(rows.length, 3, '결과 화면에 세 사람');
+    assert.ok(await page.evaluate(() => document.querySelector('#video').paused), '끝내면 영상(카메라)이 멈춤');
+    await page.screenshot({ path: join(out, 'pan-2-result.png') });
+    // 계속 마시기 → 기록 그대로 다시 셈
+    await page.click('#btn-result-continue');
+    await page.waitForFunction(() => drinkcam.state.mode === 'counting', null, { timeout: 30_000 });
+    assert.equal(await page.evaluate(() => drinkcam.counter.total()), 2, '계속 마시면 기록 유지');
+    await ctx.close();
+  }
+
+  // ── E. 카메라가 꺼졌을 때 ──
+  if (run('E')) {
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+    const page = await ctx.newPage();
+    watch(page, 'camoff');
+    await page.goto(`${BASE}/?local=1`);
+    await page.click('#btn-start-front');
+    await registerSeats(page, 'camoff');
+    await page.evaluate(() => drinkcam.counter.adjust?.(drinkcam.counter.seats[0].id, 1, 'soju'));
+    const kill = () =>
+      page.evaluate(() => {
+        const track = drinkcam.state.stream.getVideoTracks()[0];
+        track.stop();
+        track.dispatchEvent(new Event('ended')); // 다른 앱이 카메라를 가져가거나 화면이 꺼진 것처럼
+      });
+    // 1) 화면이 보이는 중이면 자동으로 다시 켜고 카운트로 돌아옴
+    await kill();
+    await page.waitForFunction(
+      () => drinkcam.state.mode === 'counting' && drinkcam.state.stream?.getVideoTracks()[0]?.readyState === 'live',
+      null,
+      { timeout: 30_000 },
+    );
+    console.log('E. 카메라가 꺼지면 자동으로 다시 켬: 모드', await page.evaluate(() => drinkcam.state.mode));
+    // 2) 다시 켜지 못하면 '카메라가 꺼졌어요' 화면 → 버튼으로 다시 켜기
+    await page.evaluate(() => {
+      window.__gum = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException('busy', 'NotReadableError'));
+    });
+    await kill();
+    await page.waitForSelector('#screen-paused:not([hidden])', { timeout: 30_000 });
+    await page.screenshot({ path: join(out, 'camoff-1-paused.png') });
+    await page.evaluate(() => {
+      navigator.mediaDevices.getUserMedia = window.__gum;
+    });
+    await page.click('#btn-paused-resume');
+    await page.waitForFunction(() => drinkcam.state.mode === 'counting', null, { timeout: 30_000 });
+    await page.waitForFunction(() => !drinkcam.state.realign, null, { timeout: 30_000 });
+    console.log('   꺼짐 화면 → 다시 켜기 후 모드:', await page.evaluate(() => drinkcam.state.mode), '| 자리', await page.evaluate(() => drinkcam.counter.seats.length));
+    assert.equal(await page.evaluate(() => drinkcam.counter.seats.length), 3, '다시 켜도 자리 유지');
+    assert.ok((await page.evaluate(() => drinkcam.counter.total())) >= 1, '다시 켜도 기록 유지');
     await ctx.close();
   }
 } catch (err) {

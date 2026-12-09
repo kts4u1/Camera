@@ -256,6 +256,46 @@ export class DrinkCounter {
     return { moved: matches.length, unmatchedFaces: faces.filter((_, i) => !matchedF.has(i)) };
   }
 
+  /** 자리 위치 기록 (폰이 움직이기 전 위치를 기억해 두었다가 realign 에 넘김) */
+  seatGeometry() {
+    return this.seats.map((s) => ({ id: s.id, cx: s.cx, cy: s.cy, fw: s.fw, fh: s.fh }));
+  }
+
+  /** 모든 자리를 (dx, dy)만큼 옮김 (폰이 살짝 밀렸을 때) */
+  shiftSeats(dx, dy) {
+    for (const s of this.seats) {
+      s.cx += dx;
+      s.cy += dy;
+    }
+  }
+
+  /**
+   * 폰이 움직인 뒤 자리를 다시 맞춥니다. base(움직이기 전 자리 위치, 없으면 지금 위치)를 (dx, dy)만큼 옮긴
+   * 곳에서 얼굴과 짝지어, 평소 얼굴이 보이는 자리(🔄 등짐이 아닌 자리)가 거의 다 짝지어지면 적용합니다.
+   * (세 자리 이상이면 한 명은 자리를 비웠을 수 있으니 하나까지 빠져도 됨)
+   * @returns {boolean} 맞췄는지
+   */
+  realign(faces, { base = null, dx = 0, dy = 0, maxDist = 1.2 } = {}, now = null) {
+    const src = new Map((base ?? this.seatGeometry()).map((g) => [g.id, g]));
+    const moved = this.seats.map((seat) => {
+      const g = src.get(seat.id) ?? seat;
+      return { cx: g.cx + dx, cy: g.cy + dy, fw: g.fw, fh: g.fh };
+    });
+    const front = this.seats.map((seat, i) => (seat.turned ? -1 : i)).filter((i) => i >= 0);
+    if (!front.length) return false;
+    const matches = matchFaces(moved, faces, maxDist, [0.6, 1.7]);
+    const matched = new Set(matches.map((m) => m.si));
+    const hit = front.filter((i) => matched.has(i)).length;
+    const need = front.length <= 2 ? front.length : front.length - 1;
+    if (hit < need) return false;
+    this.seats.forEach((seat, i) => Object.assign(seat, moved[i]));
+    for (const { si, fi } of matches) {
+      Object.assign(this.seats[si], faceToGeometry(faces[fi]));
+      this.seats[si].lastSeenAt = now;
+    }
+    return true;
+  }
+
   /**
    * 폰을 돌려 화면 방향(가로↔세로)이 바뀐 경우처럼 위치가 크게 달라졌을 때,
    * 찾은 얼굴 수가 자리 수와 같으면 왼쪽부터 순서대로 다시 짝지어 이름과 잔 수를 유지합니다.
@@ -643,6 +683,14 @@ export class DrinkCounter {
     const o = this.options;
     const match = this.assignSeat(t.box, now);
     const seat = match?.seat ?? null;
+
+    // 다른 사람 자리로 넘어간 추적(잔 인식이 끊겼다가 엉뚱한 잔과 이어진 경우)은
+    // 앞 사람의 '이미 센 잔' 상태를 넘겨받지 않음
+    if (seat && t.seatId && t.seatId !== seat.id) {
+      t.counted = false;
+      t.lowSince = null;
+      t.holdStart = null;
+    }
 
     let state = 'idle';
     let showing = false;

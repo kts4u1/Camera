@@ -652,3 +652,40 @@ test('잠깐(몇 초) 사라졌다 다시 나타나는 고정 물체는 계속 �
   run(counter, 0, 20_000, (t) => (Math.floor(t / 3000) % 2 === 0 ? [RAISED_B] : []));
   assert.equal(B.count, 0);
 });
+
+test('폰이 밀린 뒤 자리 다시 맞추기: 밀린 만큼 옮긴 곳의 얼굴과 짝지음', () => {
+  const { counter, A, B, C } = setup();
+  const base = counter.seatGeometry();
+  // 폰이 돌아가 화면이 왼쪽으로 0.3 밀림
+  const faces = [A, B, C].map((s) => face(s.cx - 0.3, s.cy, s.fw));
+  assert.equal(counter.realign(faces, { base, dx: -0.3, dy: 0 }, 0), true);
+  assert.ok(Math.abs(A.cx - 0.1) < 1e-9 && Math.abs(C.cx - 1.1) < 1e-9);
+  assert.deepEqual(counter.seats.map((s) => s.name), ['동료 1', '동료 2', '동료 3']);
+});
+
+test('자리 다시 맞추기: 얼굴이 엉뚱한 곳에 있으면 맞추지 않음', () => {
+  const { counter, A } = setup();
+  const before = counter.seatGeometry();
+  assert.equal(counter.realign([face(0.2, 0.8, 0.15)], {}, 0), false);
+  assert.deepEqual(counter.seatGeometry(), before);
+  // 한 명만 자리를 비운 건 괜찮음 (세 자리 이상)
+  const two = counter.seats.slice(1).map((s) => face(s.cx, s.cy, s.fw));
+  assert.equal(counter.realign(two, {}, 0), true);
+  assert.equal(A.cx, before[0].cx);
+});
+
+test('자리 다시 맞추기: 등진 자리는 얼굴이 없어도 됨', () => {
+  const { counter, A, B, C } = setup();
+  counter.setTurned(C.id, true);
+  assert.equal(counter.realign([A, B].map((s) => face(s.cx, s.cy, s.fw)), {}, 0), true);
+});
+
+test('한 사람의 센 잔 추적이 끊겼다가 다른 사람 잔과 이어져도, 그 사람 잔은 따로 셈', () => {
+  const { counter, A, C } = setup();
+  // C 쪽에 크게 잡힌 잔(손까지 같이 잡힌 넓은 박스)을 셈
+  run(counter, 0, 1500, [cup(1.5, 0.47, 0.3, 0.2)]);
+  assert.equal(C.count, 1);
+  // C 잔은 안 보이고, A가 잔을 듦 → 넓은 박스 추적이 A 잔과 이어질 수 있음
+  run(counter, 1666, 4000, [RAISED_A]);
+  assert.equal(A.count, 1);
+});
