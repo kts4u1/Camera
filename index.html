@@ -29,11 +29,12 @@
   <!-- 상단 바 -->
   <header id="topbar" class="only-live">
     <div class="brand">🍶 <span>잔 카운터</span></div>
-    <div id="total" class="total">총 0잔</div>
+    <div id="total" class="total">🍶 0 · 🍺 0</div>
     <div id="status" class="status">준비 중</div>
     <nav class="actions">
       <button id="btn-seats" class="ghost" title="자리 설정">👥<span class="label"> 자리</span></button>
       <button id="btn-log" class="ghost" title="기록">📋<span class="label"> 기록</span></button>
+      <button id="btn-fullscreen" class="ghost" title="전체 화면" hidden>⛶</button>
       <button id="btn-settings" class="ghost" title="설정">⚙️</button>
     </nav>
   </header>
@@ -48,8 +49,11 @@
       <p class="lead">다 마신 <b>빈 잔을 카메라에 보여주면</b><br />자리별로 몇 잔 마셨는지 자동으로 세어 줘요.</p>
       <ol class="steps">
         <li><b>폰 세우기</b> — 테이블 끝에 폰을 세워 모두의 얼굴이 화면에 들어오게 놓아 주세요. (가로 권장)</li>
-        <li><b>자리 등록</b> — AI가 얼굴을 한 번 인식해서 각자의 자리를 기억해요. 이름만 적어 주세요.</li>
-        <li><b>빈 잔 보여주기</b> — 다 마신 잔을 가슴~어깨 높이로 들어 카메라 쪽으로 1초간 보여주면 +1!</li>
+        <li><b>자리 등록</b> — AI가 얼굴을 한 번 인식해서 각자의 자리를 기억해요. 이름만 적어 주세요.
+          카메라를 <b>등지고 앉은 사람도 이때 한 번 뒤돌아</b> 카메라를 봐 주세요.</li>
+        <li><b>빈 잔 보여주기</b> — 다 마신 잔을 가슴~어깨 높이로 들어 카메라 쪽으로 1초간 보여주면 +1!
+          <b>잔 크기</b>로 소주잔 🍶 / 맥주잔 🍺 을 구분해서 따로 세요. 이때 <b>얼굴이 카메라를 보고 있어야</b> 세요
+          (등진 사람은 뒤돌아서, 옆모습만 보이는 사람은 고개를 돌려서).</li>
       </ol>
       <p class="note">화장실에 다녀와도 괜찮아요. 얼굴이 아니라 <b>자리 위치</b>로 사람을 구분해요.</p>
 
@@ -62,6 +66,8 @@
           <input id="file-input" type="file" accept="video/*" hidden />
         </label>
       </div>
+
+      <p id="ios-tip" class="note small" hidden>📱 아이폰은 Safari 주소창 때문에 화면이 꽉 차지 않아요. <b>공유 버튼 → 홈 화면에 추가</b>로 설치해서 열면 가로로 돌렸을 때 화면 전체를 써요.</p>
 
       <p class="privacy">🔒 영상은 서버로 전송·저장되지 않고 이 기기 안에서만 분석돼요. 얼굴은 자리 위치를 잡는 데만 쓰고 얼굴 특징(생체정보)은 저장하지 않아요.</p>
       <p class="privacy">음주 페이스 확인용이에요. 과음은 건강에 해로워요. 🙂</p>
@@ -91,12 +97,13 @@
       <h2>👥 자리 등록</h2>
     </div>
     <div class="panel-body">
-      <p class="small">모두 카메라를 봐 주세요. 흰 네모가 얼굴을 찾은 거예요.</p>
+      <p class="small">모두 카메라를 봐 주세요. <b>카메라를 등지고 앉은 사람도 잠깐 뒤돌아</b> 봐 주세요. 흰 네모가 얼굴을 찾은 거예요.</p>
       <div class="row">
         <button id="btn-detect" class="primary grow">📸 얼굴 인식</button>
         <button id="btn-recalibrate" class="grow" hidden title="이름과 잔 수는 그대로 두고 위치만 다시 맞춰요">📐 위치 맞추기</button>
       </div>
       <ul id="seat-list" class="seat-list"></ul>
+      <p class="small muted">평소 얼굴이 안 보이는 자리(카메라를 등지고 앉았거나, 카메라를 테이블 옆에 둬서 옆모습만 보이는 사람)는 <b>정면</b> 버튼을 눌러 <b>🔄 등짐</b>으로 바꿔 주세요. 그 사람은 뒤돌아(고개를 돌려) 얼굴과 빈 잔을 함께 보여주면 세요.</p>
       <p class="small muted">얼굴이 안 잡힌 사람은 <b>화면에서 그 사람 얼굴을 탭</b>하면 자리를 추가할 수 있어요.</p>
       <p class="small muted">폰을 옮겼거나 가로/세로를 바꿨다면 <b>위치 맞추기</b>를 눌러 주세요.</p>
       <div class="row">
@@ -120,6 +127,19 @@
         <button id="btn-share" class="grow">결과 공유/복사</button>
       </div>
       <ul id="log-list" class="log-list"></ul>
+    </div>
+  </aside>
+
+  <!-- 한 사람 기록 패널 (점수판에서 이름을 누르면 열림) -->
+  <aside id="panel-seat" class="panel" hidden>
+    <div class="panel-head">
+      <h2 id="seat-title">자리</h2>
+      <button class="ghost close" data-close>✕</button>
+    </div>
+    <div class="panel-body">
+      <div id="seat-counters" class="drink-counters"></div>
+      <p class="small muted">자동으로 못 셌거나 잘못 셌으면 여기서 직접 고쳐 주세요.</p>
+      <ul id="seat-log" class="log-list"></ul>
     </div>
   </aside>
 
@@ -160,17 +180,44 @@
         <input type="checkbox" data-setting="ignoreAtMouth" />
         <span>입에 댄 잔(마시는 중)은 세지 않기</span>
       </label>
+      <label class="setting check">
+        <input type="checkbox" data-setting="requireFace" />
+        <span>얼굴이 카메라를 볼 때만 세기 (등진 사람은 뒤돌아 보여줘야 셈 · 옆 사람 잔이 잘못 세지는 걸 막아요)</span>
+      </label>
+
+      <h3>술 종류</h3>
+      <label class="setting">
+        <span>소주/맥주 구분</span>
+        <select data-setting="drinkMode">
+          <option value="auto">잔 크기로 자동 구분 (추천)</option>
+          <option value="soju">모두 소주로 세기</option>
+          <option value="beer">모두 맥주로 세기</option>
+        </select>
+        <small>잔 높이를 그 사람 얼굴 높이와 비교해요. 멀리 앉은 사람도 같은 기준으로 판정돼요.</small>
+      </label>
+      <label class="setting">
+        <span>맥주잔 판정 크기 <output data-for="beerSizeRatio"></output></span>
+        <input type="range" data-setting="beerSizeRatio" min="0.5" max="1.3" step="0.01" />
+        <small>잔 높이가 얼굴 높이의 몇 배 이상이면 맥주잔으로 볼지. 소주가 맥주로 세지면 올리고, 맥주가 소주로 세지면 내려 주세요. 아래 '인식 결과 모두 표시'를 켜면 잔마다 이 값(×0.00)이 보여요.</small>
+      </label>
+
+      <h3>화면</h3>
+      <label class="setting check"><input type="checkbox" data-setting="fill" /><span>가로 화면에서 영상을 꽉 채우기 (위아래가 조금 잘려요)</span></label>
+      <div class="row" id="fullscreen-row" hidden>
+        <button id="btn-fullscreen-2" class="grow">⛶ 전체 화면 켜기/끄기</button>
+      </div>
 
       <h3>성능</h3>
       <label class="setting">
         <span>잔 찾는 범위</span>
         <select data-setting="cupPrecision">
           <option value="seats">자리 주변만 확대해서 (추천)</option>
+          <option value="seats-fast">자리 주변만, 빠르게 (작은 소주잔은 놓칠 수 있음)</option>
           <option value="fast">화면 통째로 (빠름)</option>
           <option value="normal">화면 좌우 2조각</option>
           <option value="precise">화면 4조각 (느림)</option>
         </select>
-        <small>'자리 주변'은 사람마다 얼굴~가슴 구역만 확대해서 봐요. 먼 자리의 작은 소주잔도 잘 잡지만, 인원이 많으면 조금 느려져요.</small>
+        <small>'자리 주변'은 사람마다 얼굴~가슴 구역을 확대해서 봐요(한 사람당 3번). 작은 소주잔도 잘 잡지만 인원이 많으면 느려져요. 폰이 뜨겁거나 느리면 '빠르게'를 써 보세요.</small>
       </label>
       <label class="setting">
         <span>잔 인식 모델</span>

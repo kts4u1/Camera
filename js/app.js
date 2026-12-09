@@ -1,6 +1,6 @@
 // 화면·카메라·AI·카운트 로직을 연결하는 메인 스크립트.
 
-import { DrinkCounter } from './counter.js';
+import { DrinkCounter, DRINKS, SOJU_GLASSES_PER_BOTTLE } from './counter.js';
 import { loadDetectors } from './detector.js';
 import { CUP_GRIDS, CUP_MODE_SEATS, FACE_GRIDS, DEFAULT_SETTINGS } from './config.js';
 
@@ -22,6 +22,13 @@ const els = {
   panelSetup: $('#panel-setup'),
   panelLog: $('#panel-log'),
   panelSettings: $('#panel-settings'),
+  panelSeat: $('#panel-seat'),
+  seatTitle: $('#seat-title'),
+  seatCounters: $('#seat-counters'),
+  seatLog: $('#seat-log'),
+  btnFullscreen: $('#btn-fullscreen'),
+  fullscreenRow: $('#fullscreen-row'),
+  iosTip: $('#ios-tip'),
   seatList: $('#seat-list'),
   logList: $('#log-list'),
   summary: $('#summary'),
@@ -35,7 +42,10 @@ const els = {
 
 const SETTINGS_KEY = 'drinkcam.settings.v1';
 const SESSION_KEY = 'drinkcam.session.v1';
-const COUNTER_KEYS = ['holdMs', 'cooldownMs', 'minCupScore', 'raiseLimit', 'reach', 'ignoreAtMouth'];
+const COUNTER_KEYS = [
+  'holdMs', 'cooldownMs', 'minCupScore', 'raiseLimit', 'reach', 'ignoreAtMouth', 'drinkMode', 'beerSizeRatio', 'requireFace',
+];
+const DRINK_KEYS = Object.keys(DRINKS); // ['soju', 'beer']
 
 function loadSettings() {
   try {
@@ -64,7 +74,12 @@ const state = {
   tracks: [], // 최근 잔 추적 상태
   flashUntil: new Map(),
   selectedSeatId: null,
-  openPanel: null, // log | settings | null
+  openPanel: null, // log | settings | seat | null
+  panelSeatId: null, // 한 사람 기록 패널에 보여줄 자리
+  fit: 'contain', // 영상 맞춤 방식: contain(전체 보이기) | cover(꽉 채우기)
+  videoDims: null, // 마지막으로 본 영상 크기 (화면 방향 바뀜 감지용)
+  reorient: null, // 화면 방향이 바뀌어 자리를 다시 맞추는 중이면 { since, tries, lastTry }
+  reorderNeeded: false, // 방향 전환 후 자동으로 못 맞춘 경우: '위치 맞추기'를 순서 기준으로
   loopRunning: false,
   busy: false,
   lastInferAt: 0,
@@ -132,6 +147,7 @@ function setMode(mode) {
     state.counter.tracks = [];
   }
   state.lastFaceAt = 0;
+  if (mode === 'counting') state.counter.startCounting(performance.now());
   syncPanels();
   renderSeatList();
   renderScoreboard();
@@ -143,14 +159,27 @@ function syncPanels() {
   const p = state.openPanel;
   els.panelLog.hidden = p !== 'log';
   els.panelSettings.hidden = p !== 'settings';
+  els.panelSeat.hidden = p !== 'seat';
   els.panelSetup.hidden = !(state.mode === 'setup' && !p);
   const live = state.mode === 'setup' || state.mode === 'counting';
   document.body.classList.toggle('panel-open', live && (!!p || state.mode === 'setup'));
+  for (const chip of els.scoreboard.children) chip.classList.toggle('selected', p === 'seat' && chip.dataset.id === state.panelSeatId);
 }
 
 function togglePanel(name) {
   state.openPanel = state.openPanel === name ? null : name;
   if (state.openPanel === 'log') renderLog();
+  syncPanels();
+}
+
+function openSeatPanel(seatId) {
+  if (state.openPanel === 'seat' && state.panelSeatId === seatId) {
+    state.openPanel = null;
+  } else {
+    state.openPanel = 'seat';
+    state.panelSeatId = seatId;
+    renderSeatPanel();
+  }
   syncPanels();
 }
 
@@ -183,7 +212,12 @@ function showModeHint() {
       0,
     );
   } else if (state.mode === 'counting') {
-    showHint('다 마신 빈 잔을 가슴~어깨 높이로 들어 카메라에 1초간 보여주세요 🍶');
+    const turned = state.counter.seats.some((st) => st.turned);
+    showHint(
+      turned
+        ? '얼굴이 카메라를 보게 한 채 빈 잔을 가슴~어깨 높이로 1초간 · 등진 사람은 뒤돌아서 🍶🍺'
+        : '다 마신 빈 잔을 가슴~어깨 높이로 들어 카메라에 1초간 보여주세요 🍶🍺',
+    );
   } else {
     els.hint.hidden = true;
   }
@@ -214,6 +248,8 @@ function updateStatus() {
 function stopSource() {
   state.stream?.getTracks().forEach((t) => t.stop());
   state.stream = null;
+  state.videoDims = null;
+  state.reorient = null;
   els.video.srcObject = null;
   els.video.removeAttribute('src');
   els.video.load();
@@ -238,6 +274,7 @@ async function playVideo() {
     });
   }
   els.video.classList.toggle('mirrored', state.mirrored);
+  state.videoDims ??= { W: v.videoWidth, H: v.videoHeight };
 }
 
 async function startCamera(facing) {
@@ -328,10 +365,10 @@ function toUnits(b, H) {
 
 /** 자리별 '잔 보여주는 구역'을 픽셀 좌표로 */
 function seatZonesPx(H) {
-  return state.counter.seats.map((seat) => {
-    const z = state.counter.showZone(seat);
-    return { x: z.x * H, y: z.y * H, w: z.w * H, h: z.h * H };
-  });
+  const fine = state.settings.cupPrecision === CUP_MODE_SEATS;
+  return state.counter.seats.flatMap((seat) =>
+    state.counter.showZones(seat, { fine }).map((z) => ({ x: z.x * H, y: z.y * H, w: z.w * H, h: z.h * H })),
+  );
 }
 
 function detectFacesUnits(grids, minScore = 0.5) {
@@ -418,12 +455,31 @@ function process(now) {
   const H = v.videoHeight;
   const s = state.settings;
 
+  if (state.reorient) {
+    handleReorient(now);
+    return;
+  }
+
   if (state.mode === 'counting') {
     const interval = 1000 / s.fps;
     if (now - state.lastInferAt < interval) return;
     const dt = now - state.lastInferAt;
     state.lastInferAt = now;
     const t0 = performance.now();
+
+    // 잔을 들고 있는데 얼굴이 최근에 안 보인 자리(등진 사람 등)는 그 주변만 얼굴을 다시 확인
+    // → 뒤돌아보는 순간을 바로 잡아서 셈
+    const needFace = state.counter.seatsNeedingFace(now);
+    if (needFace.length) {
+      const zones = needFace.map((seat) => ({
+        x: (seat.cx - 1.6 * seat.fw) * H,
+        y: (seat.cy - 1.3 * seat.fh) * H,
+        w: 3.2 * seat.fw * H,
+        h: 2.9 * seat.fh * H,
+      }));
+      const faces = state.detectors.detectFacesInZones(v, W, H, zones, 0.45).map((b) => toUnits(b, H));
+      if (faces.length) state.counter.updateFaces(faces, now);
+    }
 
     const rawCups =
       s.cupPrecision === CUP_MODE_SEATS || !CUP_GRIDS[s.cupPrecision]
@@ -440,7 +496,7 @@ function process(now) {
       state.liveFaces = detectFacesUnits(FACE_GRIDS.periodic);
       state.counter.updateFaces(state.liveFaces, now);
       // '자리 비움' 상태가 바뀐 경우에만 점수판을 다시 그림 (+/− 누르는 중에 버튼이 바뀌지 않게)
-      const sig = state.counter.seats.map((st) => (state.counter.isPresent(st, now) ? 1 : 0)).join('');
+      const sig = state.counter.seats.map((st) => (seatVisible(st, now) ? 1 : 0)).join('');
       if (sig !== state.presenceSig) {
         state.presenceSig = sig;
         renderScoreboard(now);
@@ -458,6 +514,60 @@ function process(now) {
   }
 }
 
+// ───────────────────────── 화면 방향 전환 ─────────────────────────
+//
+// 폰을 세로↔가로로 돌리면 카메라 영상도 같이 돌아가서(가로 영상 ↔ 세로 영상) 저장된 자리 위치가 맞지 않게 됩니다.
+// 사람들이 앉은 왼쪽→오른쪽 순서는 그대로이므로, 얼굴 수가 자리 수와 같으면 순서대로 다시 짝지어 줍니다.
+
+function onVideoResize() {
+  const v = els.video;
+  const W = v.videoWidth;
+  const H = v.videoHeight;
+  if (!W || !H) return;
+  const prev = state.videoDims;
+  state.videoDims = { W, H };
+  if (!prev || state.source !== 'camera') return;
+  if (prev.W > prev.H === W > H) return; // 방향은 그대로(해상도만 바뀜)
+  if (state.mode !== 'setup' && state.mode !== 'counting') return;
+  state.liveFaces = [];
+  state.tracks = [];
+  state.cupDets = [];
+  state.counter.tracks = [];
+  if (!state.counter.seats.length) {
+    showModeHint();
+    return;
+  }
+  state.reorient = { since: performance.now(), tries: 0, lastTry: 0 };
+  showHint('화면 방향이 바뀌었어요. 자리를 다시 맞추는 중… 모두 카메라를 봐 주세요', 0);
+}
+
+function handleReorient(now) {
+  const r = state.reorient;
+  // 폰을 돌리는 동안은 기다렸다가, 놓인 뒤 몇 번 시도
+  if (now - r.since < 1200 || now - r.lastTry < 700) return;
+  r.lastTry = now;
+  r.tries++;
+  const faces = detectFacesUnits(FACE_GRIDS.register, 0.45);
+  state.liveFaces = faces;
+  const total = state.counter.seats.length;
+  if (state.counter.reassignByOrder(faces, now)) {
+    state.reorient = null;
+    if (state.mode === 'counting') state.counter.startCounting(now);
+    state.reorderNeeded = false;
+    persist();
+    toast('화면 방향에 맞춰 자리를 다시 잡았어요');
+    showHint('자리 표시가 각자 얼굴에 맞는지 확인해 주세요. 틀리면 👥 자리에서 고칠 수 있어요.', 6000);
+    return;
+  }
+  if (r.tries >= 6) {
+    state.reorient = null;
+    state.reorderNeeded = true;
+    state.openPanel = null;
+    setMode('setup');
+    showHint(`화면 방향이 바뀌었어요. 지금 ${faces.length}/${total}명이 보여요. 모두 화면에 들어오게 한 뒤 "위치 맞추기"를 눌러 주세요.`, 0);
+  }
+}
+
 // ───────────────────────── 카운트 처리 ─────────────────────────
 
 function onAutoCount(ev) {
@@ -466,14 +576,15 @@ function onAutoCount(ev) {
   state.flashUntil.set(seat.id, performance.now() + 1200);
   const thumb = captureThumb(ev.box, seat);
   if (thumb) state.thumbs.set(ev.id, thumb);
-  toast(`${seat.name} +1잔 🍶 (${seat.count}잔째)`, seat.color);
+  const d = DRINKS[ev.drink] ?? DRINKS.soju;
+  toast(`${seat.name} ${d.icon} ${d.label} +1 (${seat.counts[ev.drink] ?? seat.count}잔째)`, seat.color);
   feedback();
   afterCountChange();
   setTimeout(() => renderScoreboard(), 1300);
 }
 
-function adjustSeat(seatId, delta) {
-  const ev = state.counter.adjust(seatId, delta);
+function adjustSeat(seatId, delta, drink = 'soju') {
+  const ev = state.counter.adjust(seatId, delta, drink);
   if (!ev) return;
   if (delta > 0) state.flashUntil.set(seatId, performance.now() + 600);
   afterCountChange();
@@ -485,6 +596,7 @@ function afterCountChange() {
   renderScoreboard();
   renderSeatList();
   if (state.openPanel === 'log') renderLog();
+  if (state.openPanel === 'seat') renderSeatPanel();
 }
 
 function feedback() {
@@ -507,6 +619,16 @@ function feedback() {
   } catch {
     /* 소리 재생 실패는 무시 */
   }
+}
+
+/**
+ * 화면 표시용 '얼굴이 보이는 자리'.
+ * 보통 자리는 잠깐 안 보여도(고개 숙임 등) 자리에 있는 것으로 보고 absentMs 뒤에야 '자리 비움'으로,
+ * 등진 자리(🔄)는 지금 카메라 쪽을 보고 있는지(최근 3초 안에 얼굴이 보였는지)를 보여줌.
+ */
+function seatVisible(seat, now) {
+  if (seat.turned) return seat.lastSeenAt != null && now - seat.lastSeenAt <= 3000;
+  return state.counter.isPresent(seat, now);
 }
 
 function seatFaceBox(seat) {
@@ -549,13 +671,35 @@ function captureThumb(box, seat) {
 
 // ───────────────────────── 그리기 ─────────────────────────
 
+/**
+ * 영상을 화면에 어떻게 맞출지.
+ * 폰을 가로로 두면 화면(약 19.5:9)이 영상(16:9)보다 옆으로 길어서 양옆에 검은 여백이 생기므로,
+ * 위아래를 조금 잘라 화면을 꽉 채웁니다. 끝자리 사람이 잘리지 않도록 양옆을 자르는 경우는 아주 조금만 허용.
+ * 자리 등록 중이거나 패널이 열려 있을 때는 모두의 얼굴이 보여야 하므로 전체 보이기.
+ */
+function fitMode(W, H, cw, ch) {
+  if (!state.settings.fill || state.mode !== 'counting' || document.body.classList.contains('panel-open')) return 'contain';
+  if (!cw || !ch) return 'contain';
+  const screenAR = cw / ch;
+  const videoAR = W / H;
+  if (screenAR >= videoAR) return screenAR / videoAR <= 1.5 ? 'cover' : 'contain';
+  return videoAR / screenAR <= 1.12 ? 'cover' : 'contain';
+}
+
 function view() {
   const W = els.video.videoWidth || 1280;
   const H = els.video.videoHeight || 720;
   const cw = els.overlay.clientWidth;
   const ch = els.overlay.clientHeight;
-  const s = Math.min(cw / W, ch / H);
-  return { W, H, s, ox: (cw - W * s) / 2, oy: (ch - H * s) / 2, cw, ch };
+  const fit = fitMode(W, H, cw, ch);
+  const s = fit === 'cover' ? Math.max(cw / W, ch / H) : Math.min(cw / W, ch / H);
+  return { W, H, s, ox: (cw - W * s) / 2, oy: (ch - H * s) / 2, cw, ch, fit };
+}
+
+function syncFit(fit) {
+  if (fit === state.fit) return;
+  state.fit = fit;
+  els.video.classList.toggle('cover', fit === 'cover');
 }
 
 function boxToScreen(b, v) {
@@ -623,9 +767,13 @@ function draw(now) {
   const ctx = canvas.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, cw, ch);
-  if (!els.video.videoWidth || (state.mode !== 'setup' && state.mode !== 'counting')) return;
+  if (!els.video.videoWidth || (state.mode !== 'setup' && state.mode !== 'counting')) {
+    syncFit('contain');
+    return;
+  }
 
   const v = view();
+  syncFit(v.fit);
   const debug = state.settings.debug;
 
   // 인식된 얼굴(자리 등록 중이거나 조정용 표시일 때)
@@ -643,7 +791,7 @@ function draw(now) {
   // 자리
   state.counter.seats.forEach((seat, i) => {
     const r = boxToScreen(seatFaceBox(seat), v);
-    const present = state.mode === 'setup' || state.counter.isPresent(seat, now);
+    const present = state.mode === 'setup' || seatVisible(seat, now);
     const flashing = (state.flashUntil.get(seat.id) ?? 0) > now;
     const selected = state.mode === 'setup' && seat.id === state.selectedSeatId;
     ctx.lineWidth = flashing || selected ? 5 : 3;
@@ -658,8 +806,8 @@ function draw(now) {
     }
     const label =
       state.mode === 'setup'
-        ? `${i + 1}. ${seat.name}`
-        : `${seat.name} ${seat.count}잔${present ? '' : ' · 자리 비움'}`;
+        ? `${i + 1}. ${seat.name}${seat.turned ? ' 🔄' : ''}`
+        : `${seat.name} ${drinkShort(seat)}${present ? '' : seat.turned ? ' · 🔄' : ' · 자리 비움'}`;
     drawLabel(ctx, label, r.x + r.w / 2, r.y - 4, seat.color);
 
     if (debug && state.mode === 'counting') {
@@ -686,13 +834,16 @@ function draw(now) {
 
   // 조정용: 잔을 찾는 구역과 잔 인식 원본 결과
   if (debug) {
-    if (state.settings.cupPrecision === CUP_MODE_SEATS) {
+    if (!CUP_GRIDS[state.settings.cupPrecision]) {
       ctx.lineWidth = 1;
       ctx.setLineDash([2, 6]);
+      const fine = state.settings.cupPrecision === CUP_MODE_SEATS;
       for (const seat of state.counter.seats) {
-        const r = boxToScreen(state.counter.showZone(seat), v);
         ctx.strokeStyle = hexToRgba(seat.color, 0.6);
-        ctx.strokeRect(r.x, r.y, r.w, r.h);
+        for (const z of state.counter.showZones(seat, { fine })) {
+          const r = boxToScreen(z, v);
+          ctx.strokeRect(r.x, r.y, r.w, r.h);
+        }
       }
       ctx.setLineDash([]);
     }
@@ -708,11 +859,14 @@ function draw(now) {
   }
 
   // 잔 추적 상태
-  const STATE_KO = { idle: '범위 밖', low: '테이블', mouth: '마시는 중', moving: '움직임', holding: '인증 중', counted: '완료', cooldown: '대기' };
+  const STATE_KO = {
+    idle: '범위 밖', low: '테이블', mouth: '마시는 중', moving: '움직임', static: '고정 물체',
+    holding: '인증 중', noface: '얼굴 확인', counted: '완료', cooldown: '대기',
+  };
   for (const t of state.tracks) {
     const r = boxToScreen(t.box, v);
     const seat = t.seatId ? state.counter.getSeat(t.seatId) : null;
-    const active = t.state === 'holding' || t.state === 'counted' || t.state === 'cooldown';
+    const active = t.state === 'holding' || t.state === 'noface' || t.state === 'counted' || t.state === 'cooldown';
     if (!active) {
       ctx.lineWidth = 1.5;
       ctx.strokeStyle = 'rgba(255,255,255,0.35)';
@@ -721,7 +875,8 @@ function draw(now) {
       if (debug) {
         ctx.fillStyle = 'rgba(255,255,255,0.8)';
         ctx.font = '11px sans-serif';
-        ctx.fillText(STATE_KO[t.state] ?? t.state, r.x, r.y - 3);
+        const ratio = t.heightRatio != null ? ` ×${t.heightRatio.toFixed(2)}` : '';
+        ctx.fillText((STATE_KO[t.state] ?? t.state) + ratio, r.x, r.y - 3);
       }
       continue;
     }
@@ -747,12 +902,23 @@ function draw(now) {
     ctx.beginPath();
     ctx.arc(cx, cy, rad, 0, Math.PI * 2);
     ctx.stroke();
-    ctx.strokeStyle = t.state === 'counted' ? '#69db7c' : t.state === 'cooldown' ? '#adb5bd' : color;
+    ctx.strokeStyle =
+      t.state === 'counted' ? '#69db7c' : t.state === 'cooldown' ? '#adb5bd' : t.state === 'noface' ? '#ffa94d' : color;
     ctx.beginPath();
     ctx.arc(cx, cy, rad, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * t.progress);
     ctx.stroke();
-    if (t.state === 'counted') drawLabel(ctx, '✓ +1', cx, cy - rad - 4, '#69db7c');
+    const d = DRINKS[t.drink];
+    if (t.state === 'counted') drawLabel(ctx, `✓ ${d ? `${d.icon} ${d.label} ` : ''}+1`, cx, cy - rad - 4, '#69db7c');
     else if (t.state === 'cooldown') drawLabel(ctx, '이미 셌어요', cx, cy - rad - 4, '#adb5bd');
+    else if (t.state === 'noface') drawLabel(ctx, '🙂 얼굴을 카메라 쪽으로', cx, cy - rad - 4, '#ffa94d');
+    else if (d) drawLabel(ctx, `${d.icon} ${d.label}`, cx, cy - rad - 4, color);
+    if (debug && t.heightRatio != null) {
+      ctx.fillStyle = '#fff';
+      ctx.font = '700 12px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(`×${t.heightRatio.toFixed(2)}`, cx, cy + rad + 14);
+      ctx.textAlign = 'left';
+    }
     ctx.globalAlpha = 1;
   }
 }
@@ -766,28 +932,75 @@ function el(tag, className, text) {
   return node;
 }
 
+/** '🍶3 🍺1' 처럼 마신 종류만 짧게. 아직 없으면 '0잔' */
+function drinkShort(seat) {
+  const parts = DRINK_KEYS.filter((k) => seat.counts[k] > 0).map((k) => `${DRINKS[k].icon}${seat.counts[k]}`);
+  return parts.length ? parts.join(' ') : '0잔';
+}
+
+/** '소주 3잔 · 맥주 1잔' */
+function drinkLong(counts) {
+  const parts = DRINK_KEYS.filter((k) => counts[k] > 0).map((k) => `${DRINKS[k].label} ${counts[k]}잔`);
+  return parts.length ? parts.join(' · ') : '0잔';
+}
+
+function bottleText(sojuGlasses) {
+  if (!sojuGlasses) return '';
+  const bottles = sojuGlasses / SOJU_GLASSES_PER_BOTTLE;
+  return `소주 약 ${bottles < 10 ? bottles.toFixed(1) : Math.round(bottles)}병`;
+}
+
+/** 점수판 칩 하나의 뼈대. 내용은 updateChip 에서 채움 */
+function makeChip(seat) {
+  const chip = el('button', 'chip');
+  chip.type = 'button';
+  chip.dataset.id = seat.id;
+  const who = el('div');
+  who.append(el('div', 'name'), el('div', 'away-tag'));
+  chip.appendChild(who);
+  for (const k of DRINK_KEYS) {
+    const cnt = el('span', `cnt ${k}`, DRINKS[k].icon);
+    cnt.appendChild(el('b'));
+    chip.appendChild(cnt);
+  }
+  chip.addEventListener('click', () => openSeatPanel(chip.dataset.id));
+  return chip;
+}
+
+function updateChip(chip, seat, now) {
+  chip.title = `${seat.name} 기록 보기·고치기`;
+  chip.style.setProperty('--seat', seat.color);
+  const present = seatVisible(seat, now);
+  chip.classList.toggle('away', !present && !seat.turned);
+  chip.classList.toggle('flash', (state.flashUntil.get(seat.id) ?? 0) > now);
+  chip.classList.toggle('selected', state.openPanel === 'seat' && state.panelSeatId === seat.id);
+  chip.querySelector('.name').textContent = seat.name;
+  const tag = chip.querySelector('.away-tag');
+  tag.textContent = seat.turned ? (present ? '🔄 보는 중' : '🔄 돌아봐야 셈') : present ? '' : '자리 비움';
+  tag.hidden = !tag.textContent;
+  for (const k of DRINK_KEYS) {
+    const cnt = chip.querySelector(`.cnt.${k}`);
+    cnt.classList.toggle('zero', !seat.counts[k]);
+    cnt.querySelector('b').textContent = String(seat.counts[k]);
+  }
+}
+
+/**
+ * 점수판. 칩을 매번 새로 만들면 누르는 도중에 칩이 바뀌어 탭이 씹히므로,
+ * 자리 구성이 바뀔 때만 새로 만들고 평소에는 내용만 고칩니다.
+ */
 function renderScoreboard(now = performance.now()) {
   const sb = els.scoreboard;
-  sb.replaceChildren();
-  for (const seat of state.counter.seats) {
-    const chip = el('div', 'chip');
-    chip.style.setProperty('--seat', seat.color);
-    const present = state.counter.isPresent(seat, now);
-    if (!present) chip.classList.add('away');
-    if ((state.flashUntil.get(seat.id) ?? 0) > now) chip.classList.add('flash');
-    const nameWrap = el('div');
-    nameWrap.appendChild(el('div', 'name', seat.name));
-    if (!present) nameWrap.appendChild(el('div', 'away-tag', '자리 비움'));
-    const minus = el('button', '', '−');
-    minus.title = `${seat.name} 1잔 빼기`;
-    minus.addEventListener('click', () => adjustSeat(seat.id, -1));
-    const plus = el('button', '', '+');
-    plus.title = `${seat.name} 1잔 더하기`;
-    plus.addEventListener('click', () => adjustSeat(seat.id, +1));
-    chip.append(nameWrap, el('span', 'count', String(seat.count)), minus, plus);
-    sb.appendChild(chip);
+  const seats = state.counter.seats;
+  const ids = seats.map((st) => st.id).join(',');
+  if (sb.dataset.ids !== ids) {
+    sb.replaceChildren(...seats.map(makeChip));
+    sb.dataset.ids = ids;
   }
-  els.total.textContent = `총 ${state.counter.total()}잔`;
+  seats.forEach((seat, i) => updateChip(sb.children[i], seat, now));
+  const t = state.counter.totals();
+  els.total.textContent = `${DRINKS.soju.icon} ${t.soju} · ${DRINKS.beer.icon} ${t.beer}`;
+  els.total.title = `소주 ${t.soju}잔, 맥주 ${t.beer}잔`;
 }
 
 function selectSeat(id, focus = false) {
@@ -823,6 +1036,15 @@ function renderSeatList() {
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') input.blur();
     });
+    const turn = el('button', `ghost turn${seat.turned ? ' on' : ''}`, seat.turned ? '🔄 등짐' : '정면');
+    turn.title = '카메라를 등지거나 옆으로 앉아 평소 얼굴이 안 보이는 자리면 눌러 주세요';
+    turn.setAttribute('aria-pressed', String(!!seat.turned));
+    turn.addEventListener('click', () => {
+      state.counter.setTurned(seat.id, !seat.turned);
+      persist();
+      renderSeatList();
+      renderScoreboard();
+    });
     const del = el('button', 'ghost', '✕');
     del.title = '자리 삭제';
     del.addEventListener('click', () => {
@@ -832,7 +1054,7 @@ function renderSeatList() {
       renderSeatList();
       renderScoreboard();
     });
-    li.append(el('span', 'dot', String(i + 1)), input, el('span', 'meta', `${seat.count}잔`), del);
+    li.append(el('span', 'dot', String(i + 1)), input, el('span', 'meta', drinkShort(seat)), turn, del);
     els.seatList.appendChild(li);
   });
   const has = seats.length > 0;
@@ -850,53 +1072,114 @@ function timeText(ms) {
   return new Date(ms).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
 }
 
+/** 기록 한 줄: 인증샷, 누가 무엇을, 시각, [소주↔맥주 바꾸기] [취소] */
+function logItem(ev) {
+  const li = el('li', 'log-item');
+  if (ev.cancelled) li.classList.add('cancelled');
+  const d = DRINKS[ev.drink] ?? DRINKS.soju;
+  const thumb = state.thumbs.get(ev.id);
+  if (thumb) {
+    const img = el('img');
+    img.src = thumb;
+    img.alt = `${seatName(ev)} 인증샷`;
+    li.appendChild(img);
+  } else {
+    li.appendChild(el('div', 'noimg', ev.type === 'manual' ? '✋' : d.icon));
+  }
+  const info = el('div', 'info');
+  const sign = ev.delta > 0 ? '+' : '';
+  let when = timeText(ev.at);
+  if (ev.type === 'manual') when += ' · 직접';
+  else if (ev.heightRatio != null && state.settings.debug) when += ` · 잔 크기 ×${ev.heightRatio.toFixed(2)}`;
+  if (ev.cancelled) when += ' · 취소됨';
+  info.append(el('div', 'what', `${seatName(ev)} ${d.icon} ${d.label} ${sign}${ev.delta}`), el('div', 'when', when));
+  li.appendChild(info);
+  if (!ev.cancelled) {
+    const btns = el('div', 'btns');
+    if (ev.delta > 0) {
+      const other = ev.drink === 'beer' ? 'soju' : 'beer';
+      const swap = el('button', '', `${DRINKS[other].icon}로 변경`);
+      swap.title = `${DRINKS[other].label}(으)로 바꾸기`;
+      swap.addEventListener('click', () => {
+        if (state.counter.setEventDrink(ev.id, other)) {
+          toast(`${seatName(ev)} ${DRINKS[other].icon} ${DRINKS[other].label}(으)로 바꿨어요`);
+          afterCountChange();
+        }
+      });
+      btns.appendChild(swap);
+    }
+    const undo = el('button', '', '취소');
+    undo.addEventListener('click', () => {
+      if (state.counter.undoEvent(ev.id)) afterCountChange();
+    });
+    btns.appendChild(undo);
+    li.appendChild(btns);
+  }
+  return li;
+}
+
 function renderLog() {
   els.summary.replaceChildren();
+  els.summary.append(el('span', 'head', ''), el('span', 'head', `${DRINKS.soju.icon} 소주`), el('span', 'head', `${DRINKS.beer.icon} 맥주`));
   for (const seat of state.counter.seats) {
     const name = el('span', '', seat.name);
     name.style.color = seat.color;
-    els.summary.append(name, el('span', 'n', `${seat.count}잔`));
+    els.summary.append(name, el('span', 'n', `${seat.counts.soju}잔`), el('span', 'n', `${seat.counts.beer}잔`));
   }
-  els.summary.append(el('span', 'total-row', '합계'), el('span', 'n total-row', `${state.counter.total()}잔`));
+  const t = state.counter.totals();
+  els.summary.append(
+    el('span', 'total-row', '합계'),
+    el('span', 'n total-row', `${t.soju}잔`),
+    el('span', 'n total-row', `${t.beer}잔`),
+  );
+  if (t.soju) els.summary.append(el('span', 'bottles', `${bottleText(t.soju)} (1병 = ${SOJU_GLASSES_PER_BOTTLE}잔 기준)`));
 
   els.logList.replaceChildren();
   const events = [...state.counter.events].reverse();
   if (!events.length) els.logList.appendChild(el('li', 'small muted', '아직 기록이 없어요.'));
-  for (const ev of events) {
-    const li = el('li', 'log-item');
-    if (ev.cancelled) li.classList.add('cancelled');
-    const thumb = state.thumbs.get(ev.id);
-    if (thumb) {
-      const img = el('img');
-      img.src = thumb;
-      img.alt = `${seatName(ev)} 인증샷`;
-      li.appendChild(img);
-    } else {
-      li.appendChild(el('div', 'noimg', ev.type === 'manual' ? '✋' : '🍶'));
-    }
-    const info = el('div', 'info');
-    const sign = ev.delta > 0 ? '+' : '';
-    info.append(
-      el('div', 'what', `${seatName(ev)} ${sign}${ev.delta}잔${ev.type === 'manual' ? ' (직접)' : ''}`),
-      el('div', 'when', timeText(ev.at) + (ev.cancelled ? ' · 취소됨' : '')),
-    );
-    li.appendChild(info);
-    if (!ev.cancelled) {
-      const undo = el('button', '', '취소');
-      undo.addEventListener('click', () => {
-        if (state.counter.undoEvent(ev.id)) afterCountChange();
-      });
-      li.appendChild(undo);
-    }
-    els.logList.appendChild(li);
+  for (const ev of events) els.logList.appendChild(logItem(ev));
+}
+
+/** 한 사람 기록 패널: 종류별 −/+ 와 그 사람의 기록 */
+function renderSeatPanel() {
+  const seat = state.counter.getSeat(state.panelSeatId);
+  if (!seat) {
+    state.openPanel = null;
+    syncPanels();
+    return;
   }
+  els.panelSeat.style.setProperty('--seat', seat.color);
+  els.seatTitle.textContent = '';
+  const dot = el('span', '', '● ');
+  dot.style.color = seat.color;
+  els.seatTitle.append(dot, document.createTextNode(seat.name));
+
+  els.seatCounters.replaceChildren();
+  for (const k of DRINK_KEYS) {
+    const row = el('div', 'drink-row');
+    const minus = el('button', '', '−');
+    minus.title = `${seat.name} ${DRINKS[k].label} 1잔 빼기`;
+    minus.disabled = seat.counts[k] <= 0;
+    minus.addEventListener('click', () => adjustSeat(seat.id, -1, k));
+    const plus = el('button', 'primary', '+');
+    plus.title = `${seat.name} ${DRINKS[k].label} 1잔 더하기`;
+    plus.addEventListener('click', () => adjustSeat(seat.id, +1, k));
+    row.append(el('span', 'label', `${DRINKS[k].icon} ${DRINKS[k].label}`), minus, el('span', 'n', String(seat.counts[k])), plus);
+    els.seatCounters.appendChild(row);
+  }
+
+  els.seatLog.replaceChildren();
+  const events = state.counter.events.filter((e) => e.seatId === seat.id).reverse();
+  if (!events.length) els.seatLog.appendChild(el('li', 'small muted', '아직 기록이 없어요.'));
+  for (const ev of events) els.seatLog.appendChild(logItem(ev));
 }
 
 function summaryText() {
   const date = new Date().toLocaleDateString('ko-KR', { month: 'long', day: 'numeric', weekday: 'short' });
   const lines = [`🍶 잔 카운터 기록 (${date})`];
-  for (const seat of state.counter.seats) lines.push(`${seat.name}: ${seat.count}잔`);
-  lines.push(`합계: ${state.counter.total()}잔`);
+  for (const seat of state.counter.seats) lines.push(`${seat.name}: ${drinkLong(seat.counts)}`);
+  const t = state.counter.totals();
+  lines.push(`합계: 소주 ${t.soju}잔${t.soju ? ` (${bottleText(t.soju)})` : ''} · 맥주 ${t.beer}잔`);
   return lines.join('\n');
 }
 
@@ -968,6 +1251,19 @@ async function onRecalibrate() {
   await withButtonBusy(els.btnRecalibrate, '맞추는 중…', () => {
     const faces = detectFacesUnits(FACE_GRIDS.register, 0.45);
     state.liveFaces = faces;
+    if (state.reorderNeeded) {
+      // 화면 방향이 바뀐 뒤라 예전 위치와 비교할 수 없음 → 왼쪽부터 순서대로 짝지음
+      const total = state.counter.seats.length;
+      if (state.counter.reassignByOrder(faces, performance.now())) {
+        state.reorderNeeded = false;
+        toast(`${total}명 위치를 맞췄어요`);
+        showHint('자리 표시가 각자 얼굴에 맞는지 확인해 주세요.', 5000);
+      } else {
+        toast(`${faces.length}/${total}명만 보여요`);
+        showHint(`모두(${total}명) 화면에 보이게 하고 다시 눌러 주세요. 사람 수가 바뀌었다면 "자리 모두 지우기" 후 다시 인식해 주세요.`, 0);
+      }
+      return;
+    }
     const { moved } = state.counter.recalibrate(faces, performance.now());
     const missing = state.counter.seats.length - moved;
     toast(`${moved}명 위치를 맞췄어요`);
@@ -1023,6 +1319,7 @@ function formatSetting(key, val) {
     case 'minCupScore': return `${Math.round(val * 100)}%`;
     case 'raiseLimit': return `×${Number(val).toFixed(1)}`;
     case 'reach': return `×${Number(val).toFixed(1)}`;
+    case 'beerSizeRatio': return `×${Number(val).toFixed(2)}`;
     case 'fps': return `${val}회`;
     default: return String(val);
   }
@@ -1092,11 +1389,68 @@ function newSession() {
   else syncPanels();
 }
 
+// ───────────────────────── 전체 화면 ─────────────────────────
+//
+// 폰을 가로로 돌렸을 때 주소창 없이 화면 전체를 쓰도록. 아이폰 Safari는 웹페이지 전체 화면을 지원하지 않아서
+// '홈 화면에 추가'로 설치해 열도록 안내합니다(설치하면 주소창 없이 열림).
+
+const fullscreenSupported = !!(document.fullscreenEnabled || document.webkitFullscreenEnabled);
+const isTouchDevice = matchMedia('(pointer: coarse)').matches;
+const isInstalled =
+  matchMedia('(display-mode: standalone), (display-mode: fullscreen)').matches || navigator.standalone === true;
+
+function isFullscreen() {
+  return !!(document.fullscreenElement || document.webkitFullscreenElement);
+}
+
+function enterFullscreen() {
+  const root = document.documentElement;
+  try {
+    const p = root.requestFullscreen ? root.requestFullscreen({ navigationUI: 'hide' }) : root.webkitRequestFullscreen?.();
+    p?.catch?.(() => {});
+  } catch {
+    /* 지원하지 않거나 거부됨 */
+  }
+}
+
+function exitFullscreen() {
+  try {
+    const p = document.exitFullscreen ? document.exitFullscreen() : document.webkitExitFullscreen?.();
+    p?.catch?.(() => {});
+  } catch {
+    /* 무시 */
+  }
+}
+
+function toggleFullscreen() {
+  if (isFullscreen()) exitFullscreen();
+  else enterFullscreen();
+}
+
+/** 휴대폰에서 시작 버튼을 누르면 바로 전체 화면으로 (버튼을 누른 순간에만 허용되므로 클릭 처리 안에서 호출) */
+function autoFullscreen() {
+  if (fullscreenSupported && isTouchDevice && !isInstalled && !isFullscreen()) enterFullscreen();
+}
+
+function syncFullscreenButton() {
+  const on = isFullscreen();
+  els.btnFullscreen.title = on ? '전체 화면 끄기' : '전체 화면';
+  els.btnFullscreen.classList.toggle('on', on);
+}
+
 // ───────────────────────── 이벤트 연결 ─────────────────────────
 
 function bindUI() {
-  $('#btn-start-front').addEventListener('click', () => confirmFresh() && start('camera', { facing: 'user' }));
-  $('#btn-start-back').addEventListener('click', () => confirmFresh() && start('camera', { facing: 'environment' }));
+  $('#btn-start-front').addEventListener('click', () => {
+    if (!confirmFresh()) return;
+    autoFullscreen();
+    start('camera', { facing: 'user' });
+  });
+  $('#btn-start-back').addEventListener('click', () => {
+    if (!confirmFresh()) return;
+    autoFullscreen();
+    start('camera', { facing: 'environment' });
+  });
   $('#file-input').addEventListener('change', (e) => {
     const file = e.target.files?.[0];
     if (file && confirmFresh()) start('file', { url: URL.createObjectURL(file) });
@@ -1104,7 +1458,9 @@ function bindUI() {
   });
   els.btnResume.addEventListener('click', () => {
     const saved = loadSession();
-    if (saved) start('camera', { facing: saved.facing ?? 'user', resume: saved });
+    if (!saved) return;
+    autoFullscreen();
+    start('camera', { facing: saved.facing ?? 'user', resume: saved });
   });
   $('#btn-error-back').addEventListener('click', () => {
     setMode('intro');
@@ -1141,6 +1497,15 @@ function bindUI() {
     setMode('counting');
   });
   els.overlay.addEventListener('click', onOverlayTap);
+  els.video.addEventListener('resize', onVideoResize);
+
+  els.btnFullscreen.hidden = !fullscreenSupported;
+  els.fullscreenRow.hidden = !fullscreenSupported;
+  els.btnFullscreen.addEventListener('click', toggleFullscreen);
+  $('#btn-fullscreen-2').addEventListener('click', toggleFullscreen);
+  document.addEventListener('fullscreenchange', syncFullscreenButton);
+  document.addEventListener('webkitfullscreenchange', syncFullscreenButton);
+  els.iosTip.hidden = fullscreenSupported || !isTouchDevice || isInstalled;
 
   $('#btn-share').addEventListener('click', shareSummary);
   $('#btn-switch-camera').addEventListener('click', switchCamera);

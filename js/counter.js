@@ -12,6 +12,10 @@
 //      holdMs 동안 거의 움직이지 않으면 "빈 잔을 보여줬다"고 보고 그 자리 사람에게 +1 합니다.
 //   4. 중복 방지: 한 번 센 잔은 내려놓았다가(rearmMs) 다시 들어야 또 셀 수 있고,
 //      같은 사람은 cooldownMs 안에 두 번 세지 않습니다.
+//   5. 얼굴 확인(requireFace): 잔을 들 때 그 자리의 얼굴이 카메라 쪽을 보고 있어야 셉니다.
+//      카메라를 등지고 앉은 사람·옆모습만 보이는 사람도 뒤돌아(고개를 돌려) 얼굴과 잔을 함께 보여주면 셀 수 있고,
+//      얼굴이 안 보이는 자리 근처에서 다른 사람이 든 잔이 잘못 세지는 것도 막습니다.
+//   6. 고정된 물체 무시: 처음부터 있었거나 한 자리에 오래 있는 '잔처럼 보이는 것'(옷깃·벽 장식 등 오인식)은 세지 않습니다.
 
 import { center, iou } from './geometry.js';
 
@@ -43,7 +47,53 @@ export const DEFAULT_OPTIONS = Object.freeze({
   driftMaxDist: 1.2,
   /** 이 시간(ms) 이상 얼굴이 안 보이면 '자리 비움'으로 표시 (카운트는 계속 가능) */
   absentMs: 8000,
+  /** 잔을 들었을 때 그 자리의 얼굴이 카메라에 보여야 셈 (등지거나 옆으로 앉은 사람은 돌아봐야 셈) */
+  requireFace: true,
+  /** '얼굴이 보인다'로 인정하는 최근 시간(ms). 분석이 느린 기기에서는 자동으로 늘어남 */
+  faceRecentMs: 1500,
+  /** 같은 자리에서 이 시간(ms) 넘게 보인 물체는 '고정된 물체(오인식)'로 보고 세지 않음 */
+  staticMs: 4000,
+  /** 카운트 시작 후 이 시간(ms) 안에 이미 있던 물체도 고정된 물체로 봄 (카운트 시작 전부터 있던 것) */
+  warmupMs: 1500,
+  /** 잔 종류: 'auto' 크기로 자동 구분 / 'soju' 모두 소주 / 'beer' 모두 맥주 */
+  drinkMode: 'auto',
+  /**
+   * 잔 높이가 얼굴 높이의 이 비율 이상이면 맥주잔으로 봄.
+   * AI 얼굴 박스는 눈썹~입 아래 정도(실제 약 11~12cm)를 잡습니다. 이 박스 대비
+   * 소주잔(약 6cm) ≈ 0.5~0.6, 맥주잔(11~15cm) ≈ 1.0~1.3. 잔을 카메라 쪽으로 내밀면 둘 다 조금 커 보이므로
+   * 그 사이인 0.85를 기본값으로 씀.
+   */
+  beerSizeRatio: 0.85,
 });
+
+export const DRINKS = Object.freeze({
+  soju: { label: '소주', icon: '🍶' },
+  beer: { label: '맥주', icon: '🍺' },
+});
+
+/** 소주 한 병(360ml)을 소주잔(약 50ml)으로 따른 잔 수 */
+export const SOJU_GLASSES_PER_BOTTLE = 7;
+
+function median(values) {
+  if (!values.length) return 0;
+  const v = [...values].sort((a, b) => a - b);
+  const m = Math.floor(v.length / 2);
+  return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2;
+}
+
+/**
+ * 잔 크기로 소주/맥주를 구분합니다.
+ * 화면 속 잔 크기는 거리에 따라 달라지므로, 그 사람 얼굴 높이에 대한 잔 높이 비율(heightRatio)을 씁니다.
+ * 잔 모양(세로/가로 비율)도 조금 참고합니다: 맥주잔은 길쭉하고, 소주잔은 높이와 폭이 비슷합니다.
+ * @param {{ heightRatio: number, aspect: number }} glass
+ * @returns {{ drink: 'soju'|'beer', score: number }} score ≥ 1 이면 맥주
+ */
+export function classifyGlass({ heightRatio, aspect }, beerSizeRatio = DEFAULT_OPTIONS.beerSizeRatio) {
+  let score = heightRatio / beerSizeRatio;
+  if (aspect >= 1.4) score *= 1.15;
+  else if (aspect <= 1.15) score *= 0.87;
+  return { drink: score >= 1 ? 'beer' : 'soju', score };
+}
 
 export const SEAT_COLORS = [
   '#ff6b6b', '#4dabf7', '#ffd43b', '#69db7c', '#da77f2', '#ff922b',
@@ -113,7 +163,9 @@ export class DrinkCounter {
       name,
       color: this._nextColor(),
       ...geom,
-      count: 0,
+      count: 0, // 전체 잔 수 (= counts.soju + counts.beer)
+      counts: { soju: 0, beer: 0 },
+      turned: false, // 카메라를 등지거나 옆으로 앉아 평소 얼굴이 안 보이는 자리
       lastSeenAt: null,
       lastCountAt: -Infinity,
     };
@@ -153,6 +205,12 @@ export class DrinkCounter {
     if (seat) seat.name = name;
   }
 
+  /** 평소 얼굴이 안 보이는 자리(카메라를 등지거나 옆으로 앉음)로 표시. 화면 표시에만 쓰이고 판정은 같음 */
+  setTurned(id, turned) {
+    const seat = this.getSeat(id);
+    if (seat) seat.turned = !!turned;
+  }
+
   getSeat(id) {
     return this.seats.find((s) => s.id === id) ?? null;
   }
@@ -169,6 +227,24 @@ export class DrinkCounter {
     }
     const matchedF = new Set(matches.map((m) => m.fi));
     return { moved: matches.length, unmatchedFaces: faces.filter((_, i) => !matchedF.has(i)) };
+  }
+
+  /**
+   * 폰을 돌려 화면 방향(가로↔세로)이 바뀐 경우처럼 위치가 크게 달라졌을 때,
+   * 찾은 얼굴 수가 자리 수와 같으면 왼쪽부터 순서대로 다시 짝지어 이름과 잔 수를 유지합니다.
+   * (폰을 돌려도 사람들의 좌우 순서는 그대로이기 때문)
+   * @returns {boolean} 다시 짝지었는지
+   */
+  reassignByOrder(faces, now = null) {
+    if (!faces.length || faces.length !== this.seats.length) return false;
+    const seats = [...this.seats].sort((a, b) => a.cx - b.cx);
+    const sorted = [...faces].sort((a, b) => center(a).x - center(b).x);
+    seats.forEach((seat, i) => {
+      Object.assign(seat, faceToGeometry(sorted[i]));
+      seat.lastSeenAt = now;
+    });
+    this.tracks = [];
+    return true;
   }
 
   /**
@@ -215,6 +291,31 @@ export class DrinkCounter {
     return seat.lastSeenAt != null && now - seat.lastSeenAt <= this.options.absentMs;
   }
 
+  /** 방금 얼굴이 보였는지 (잔을 셀 때 확인). 분석이 느리면 그만큼 여유를 줌 */
+  faceRecent(seat, now) {
+    const limit = Math.max(this.options.faceRecentMs, (this._interval ?? 0) * 2.5);
+    return seat.lastSeenAt != null && now - seat.lastSeenAt <= limit;
+  }
+
+  /**
+   * 얼굴 확인이 필요한 자리: 잔을 들고 있는데 얼굴이 최근에 안 보인 자리.
+   * 앱은 이 자리들 주변만 얼굴 인식을 더 자주 돌려서, 돌아보는 순간을 바로 잡습니다.
+   */
+  seatsNeedingFace(now) {
+    if (!this.options.requireFace) return [];
+    const ids = new Set(
+      this.tracks.filter((t) => t.seatId && (t.state === 'holding' || t.state === 'noface')).map((t) => t.seatId),
+    );
+    return this.seats.filter((s) => ids.has(s.id) && !this.faceRecent(s, now));
+  }
+
+  /** 카운트를 시작할 때 호출: 잔 추적과 고정 물체 기록을 새로 시작 */
+  startCounting(now) {
+    this.tracks = [];
+    this.spots = [];
+    this._countingSince = now;
+  }
+
   /**
    * 자리별 '잔 보여주는 구역'(단위 좌표 박스). 얼굴 조금 위부터 가슴 아래까지, 좌우로 어깨 너머까지.
    * 이 구역만 잘라 확대해서 잔을 찾으면, 화면 전체를 볼 때보다 작은 잔(특히 먼 자리의 소주잔)을 훨씬 잘 잡습니다.
@@ -227,18 +328,42 @@ export class DrinkCounter {
   }
 
   /**
+   * 잔을 찾을 구역들. [자리 전체 구역, 왼쪽 절반, 오른쪽 절반]
+   * 인식 AI는 구역을 일정한 크기로 줄여서 보기 때문에, 전체 구역만 보면 작은 소주잔(얼굴의 절반 크기)은
+   * 너무 작아져서 놓칩니다. 그래서 얼굴~가슴 높이를 좌우 절반씩 더 확대해서 한 번 더 봅니다.
+   * 전체 구역은 큰 맥주잔이 절반 구역 경계에 잘리지 않게 온전히 잡는 역할입니다.
+   * @param {{ fine?: boolean }} opts fine=false면 전체 구역만 (빠르지만 작은 잔을 놓칠 수 있음)
+   */
+  showZones(seat, { fine = true } = {}) {
+    const zone = this.showZone(seat);
+    if (!fine) return [zone];
+    const top = seat.cy - 0.7 * seat.fh;
+    const bottom = seat.cy + Math.max(2.4, this.options.raiseLimit + 0.6) * seat.fh;
+    const w = 2.6 * seat.fw; // 가운데에서 0.6 얼굴너비만큼 겹침
+    return [
+      zone,
+      { x: seat.cx - 2.3 * seat.fw, y: top, w, h: bottom - top },
+      { x: seat.cx - 0.3 * seat.fw, y: top, w, h: bottom - top },
+    ];
+  }
+
+  /**
    * 잔 박스가 누구 자리의 것인지 판단합니다.
    * 거리(얼굴 너비 기준)로 후보를 고르고, 잔 크기가 그 사람 얼굴 크기에 어울리는지도 함께 봅니다.
    * (멀리 앉은 사람의 작은 잔이 가까이 앉은 사람의 큰 얼굴 근처에 겹쳐 보이는 경우를 구분하기 위함)
    */
-  assignSeat(box) {
+  assignSeat(box, now = null) {
     const c = center(box);
+    const preferFace = this.options.requireFace && now != null;
     let best = null;
     for (const seat of this.seats) {
       const d = Math.hypot(c.x - seat.cx, c.y - seat.cy) / seat.fw;
       if (d > this.options.reach) continue;
       const sizeRatio = box.h / seat.fh;
-      const cost = d + Math.abs(Math.log(Math.max(sizeRatio, 1e-3) / 0.6));
+      let cost = d + Math.abs(Math.log(Math.max(sizeRatio, 1e-3) / 0.8));
+      // 얼굴이 보이는 자리를 우선: 등지고 앉은 사람의 뒤통수 근처에 보이는 잔은
+      // 그 뒤에 앉아 얼굴이 보이는 사람의 잔일 가능성이 큼
+      if (preferFace && !this.faceRecent(seat, now)) cost += 1.5;
       if (!best || cost < best.cost) best = { seat, d, cost };
     }
     return best;
@@ -254,6 +379,7 @@ export class DrinkCounter {
    */
   updateCups(detections, now) {
     const o = this.options;
+    this._updateSpots(detections, now);
     const dets = detections.filter((d) => (d.score ?? 1) >= o.minCupScore);
 
     // 분석 간격을 재서, 느린 기기에서는 끊김 허용 시간을 그만큼 늘림
@@ -351,9 +477,56 @@ export class DrinkCounter {
     return { events, tracks: this.tracks.map((t) => this.trackView(t, now)) };
   }
 
+  /**
+   * 고정된 물체 기록. 점수와 상관없이 모든 인식 결과를 위치별로 모아서, 얼마나 오래 보였는지 잽니다.
+   * 진짜 잔은 들어 올린 뒤 1~2초 안에 세어지므로, 한 자리에서 몇 초 넘게 보이는 것은 오인식으로 봅니다.
+   */
+  _updateSpots(detections, now) {
+    this.spots ??= [];
+    if (this._countingSince == null) this._countingSince = now;
+    const last = this._lastSpotAt ?? now;
+    const dt = Math.min(Math.max(now - last, 0), 1000);
+    this._lastSpotAt = now;
+    const warm = now - this._countingSince <= this.options.warmupMs;
+    const resetGap = Math.max(6000, (this._interval ?? 0) * 4);
+    for (const d of detections) {
+      let best = null;
+      for (const sp of this.spots) {
+        const ov = iou(sp.box, d);
+        if (ov >= 0.4 && (!best || ov > best.ov)) best = { sp, ov };
+      }
+      if (best) {
+        const sp = best.sp;
+        if (sp.lastSeen !== now) {
+          // 한동안 안 보였다가 다시 나타나면(잔을 내려놨다가 같은 자리에 다시 든 경우) 새 물체로 봄
+          if (now - sp.lastSeen > resetGap) {
+            sp.seenMs = 0;
+            sp.preexisting = warm;
+          } else {
+            sp.seenMs += dt;
+          }
+        }
+        sp.lastSeen = now;
+        sp.box = { x: d.x, y: d.y, w: d.w, h: d.h };
+        if (warm) sp.preexisting = true;
+      } else {
+        this.spots.push({ box: { x: d.x, y: d.y, w: d.w, h: d.h }, firstSeen: now, lastSeen: now, seenMs: 0, preexisting: warm });
+      }
+    }
+    // 30초 넘게 안 보인 기록은 지움
+    this.spots = this.spots.filter((sp) => now - sp.lastSeen <= 30_000).slice(-200);
+  }
+
+  _isStatic(box) {
+    for (const sp of this.spots ?? []) {
+      if (iou(sp.box, box) >= 0.4 && (sp.preexisting || sp.seenMs >= this.options.staticMs)) return true;
+    }
+    return false;
+  }
+
   _evaluate(t, now) {
     const o = this.options;
-    const match = this.assignSeat(t.box);
+    const match = this.assignSeat(t.box, now);
     const seat = match?.seat ?? null;
 
     let state = 'idle';
@@ -369,6 +542,7 @@ export class DrinkCounter {
       if (below > o.raiseLimit) state = 'low';
       else if (atMouth) state = 'mouth';
       else if (t.moved / seat.fw > o.maxMove) state = 'moving';
+      else if (this._isStatic(t.box)) state = 'static';
       else {
         showing = true;
         state = 'holding';
@@ -398,31 +572,46 @@ export class DrinkCounter {
     if (t.holdStart == null || t.seatId !== seat.id) {
       t.holdStart = now;
       t.holdSightings = 0;
+      t.samples = [];
     }
     t.holdSightings += 1;
+    // 잔 종류 판정용 표본: 얼굴 높이 대비 잔 높이, 잔의 세로/가로 비율
+    t.samples.push({ h: t.box.h / seat.fh, a: t.box.h / Math.max(t.box.w, 1e-6) });
+    if (t.samples.length > 12) t.samples.shift();
     t.seatId = seat.id;
     t.state = 'holding';
     // 시간도 채우고, 최소 두 번은 들고 있는 모습이 잡혀야 인증 (한 프레임 오인식 방지)
     if (now - t.holdStart < o.holdMs || t.holdSightings < 2) return null;
+    // 얼굴이 카메라 쪽을 봐야 인증 (등지고 앉은 사람은 뒤돌아봐야 셈). 얼굴이 보일 때까지 기다림
+    if (o.requireFace && !this.faceRecent(seat, now)) {
+      t.state = 'noface';
+      return null;
+    }
 
     t.counted = true;
     if (now - seat.lastCountAt < o.cooldownMs) {
       t.state = 'cooldown';
       return null;
     }
+    const guess = this.guessDrink(t);
     seat.count += 1;
+    seat.counts[guess.drink] += 1;
     seat.lastCountAt = now;
     t.state = 'counted';
+    t.drink = guess.drink;
     const ev = {
       id: newId('e'),
       type: 'auto',
       seatId: seat.id,
       seatName: seat.name,
+      drink: guess.drink,
       delta: 1,
       at: this.clock(),
       box: { ...t.box },
       label: t.label,
       score: t.score,
+      heightRatio: guess.heightRatio,
+      aspect: guess.aspect,
     };
     this.events.push(ev);
     return ev;
@@ -435,6 +624,8 @@ export class DrinkCounter {
         : t.state === 'counted'
           ? 1
           : 0;
+    const seat = t.seatId ? this.getSeat(t.seatId) : null;
+    const active = t.state === 'holding' || t.state === 'noface' || t.state === 'counted' || t.state === 'cooldown';
     return {
       id: t.id,
       box: t.box,
@@ -442,26 +633,42 @@ export class DrinkCounter {
       label: t.label,
       seatId: t.seatId,
       state: t.state,
-      progress,
+      progress: t.state === 'noface' ? 1 : progress,
       stale: now - t.lastSeen > 0,
+      heightRatio: seat ? t.box.h / seat.fh : null,
+      drink: t.state === 'counted' && t.drink ? t.drink : active ? this.guessDrink(t).drink : null,
     };
+  }
+
+  /** 인증 중인 잔의 종류 추정 (들고 있는 동안 모은 크기 표본의 중앙값 사용) */
+  guessDrink(t) {
+    const samples = t.samples?.length ? t.samples : [];
+    const heightRatio = median(samples.map((x) => x.h));
+    const aspect = median(samples.map((x) => x.a));
+    if (this.options.drinkMode === 'soju' || this.options.drinkMode === 'beer') {
+      return { drink: this.options.drinkMode, heightRatio, aspect, score: null };
+    }
+    const { drink, score } = classifyGlass({ heightRatio, aspect }, this.options.beerSizeRatio);
+    return { drink, heightRatio, aspect, score };
   }
 
   // ───────────────────────── 기록 ─────────────────────────
 
-  /** 직접 +1 / -1. 실제로 바뀐 경우에만 기록을 남깁니다. */
-  adjust(seatId, delta) {
+  /** 직접 +1 / -1 (술 종류별). 실제로 바뀐 경우에만 기록을 남깁니다. */
+  adjust(seatId, delta, drink = 'soju') {
     const seat = this.getSeat(seatId);
-    if (!seat) return null;
-    const next = Math.max(0, seat.count + delta);
-    const actual = next - seat.count;
+    if (!seat || !DRINKS[drink]) return null;
+    const next = Math.max(0, seat.counts[drink] + delta);
+    const actual = next - seat.counts[drink];
     if (actual === 0) return null;
-    seat.count = next;
+    seat.counts[drink] = next;
+    seat.count += actual;
     const ev = {
       id: newId('e'),
       type: 'manual',
       seatId,
       seatName: seat.name,
+      drink,
       delta: actual,
       at: this.clock(),
     };
@@ -474,8 +681,28 @@ export class DrinkCounter {
     const ev = this.events.find((e) => e.id === eventId);
     if (!ev || ev.cancelled) return false;
     const seat = this.getSeat(ev.seatId);
-    if (seat) seat.count = Math.max(0, seat.count - ev.delta);
+    if (seat) {
+      const drink = DRINKS[ev.drink] ? ev.drink : 'soju';
+      const before = seat.counts[drink];
+      seat.counts[drink] = Math.max(0, before - ev.delta);
+      seat.count = Math.max(0, seat.count - (before - seat.counts[drink]));
+    }
     ev.cancelled = true;
+    return true;
+  }
+
+  /** 소주↔맥주를 잘못 판정한 기록의 종류를 바꿉니다. */
+  setEventDrink(eventId, drink) {
+    const ev = this.events.find((e) => e.id === eventId);
+    if (!ev || ev.cancelled || !DRINKS[drink] || ev.drink === drink) return false;
+    const seat = this.getSeat(ev.seatId);
+    const from = DRINKS[ev.drink] ? ev.drink : 'soju';
+    if (seat) {
+      const moved = Math.min(ev.delta, seat.counts[from]);
+      seat.counts[from] -= moved;
+      seat.counts[drink] += moved;
+    }
+    ev.drink = drink;
     return true;
   }
 
@@ -483,14 +710,22 @@ export class DrinkCounter {
     return this.seats.reduce((sum, s) => sum + s.count, 0);
   }
 
+  /** 술 종류별 합계 */
+  totals() {
+    return this.seats.reduce(
+      (acc, s) => ({ soju: acc.soju + s.counts.soju, beer: acc.beer + s.counts.beer }),
+      { soju: 0, beer: 0 },
+    );
+  }
+
   toJSON() {
     return {
       version: 1,
-      seats: this.seats.map(({ id, name, color, cx, cy, fw, fh, count }) => ({
-        id, name, color, cx, cy, fw, fh, count,
+      seats: this.seats.map(({ id, name, color, cx, cy, fw, fh, count, counts, turned }) => ({
+        id, name, color, cx, cy, fw, fh, count, counts: { ...counts }, turned: !!turned,
       })),
-      events: this.events.map(({ id, type, seatId, seatName, delta, at, cancelled }) => ({
-        id, type, seatId, seatName, delta, at, cancelled: !!cancelled,
+      events: this.events.map(({ id, type, seatId, seatName, drink, delta, at, cancelled }) => ({
+        id, type, seatId, seatName, drink, delta, at, cancelled: !!cancelled,
       })),
     };
   }
@@ -498,12 +733,12 @@ export class DrinkCounter {
   static fromJSON(data, options = {}, deps = {}) {
     const counter = new DrinkCounter(options, deps);
     if (!data || data.version !== 1) return counter;
-    counter.seats = (data.seats ?? []).map((s) => ({
-      ...s,
-      lastSeenAt: null,
-      lastCountAt: -Infinity,
-    }));
-    counter.events = (data.events ?? []).map((e) => ({ ...e }));
+    counter.seats = (data.seats ?? []).map((s) => {
+      // 종류 구분 이전에 저장된 기록은 모두 소주로 취급
+      const counts = s.counts ? { soju: s.counts.soju ?? 0, beer: s.counts.beer ?? 0 } : { soju: s.count ?? 0, beer: 0 };
+      return { ...s, counts, count: counts.soju + counts.beer, turned: !!s.turned, lastSeenAt: null, lastCountAt: -Infinity };
+    });
+    counter.events = (data.events ?? []).map((e) => ({ ...e, drink: DRINKS[e.drink] ? e.drink : 'soju' }));
     return counter;
   }
 }

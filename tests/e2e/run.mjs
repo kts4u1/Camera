@@ -8,9 +8,12 @@
 //   npm run test:e2e
 //
 // 시나리오
-//   A. 영상 파일 모드: 영상 1회 재생 동안 오른쪽 사람 1잔, 왼쪽 사람 1잔, 가운데 0잔이어야 함
+//   A. 영상 파일 모드: 영상 1회 재생 동안 오른쪽 사람 맥주 1잔, 왼쪽 사람 소주 1잔, 가운데 0잔이어야 함
+//      (잔 크기로 소주/맥주 구분, 기록에서 종류 바꾸기·취소)
 //   B. 가짜 카메라 모드(전면=좌우반전): 같은 영상을 카메라처럼 넣었을 때 가운데 사람은 0잔,
 //      양쪽 사람만 세어져야 함
+//   C. 카메라를 등지고 앉은 사람: 등록 때 한 번 뒤돌아보고(🔄 등짐 표시), 뒤돌아 얼굴과 잔을 함께 보여주면 +1,
+//      등진 채 잔만 들면 세지 않아야 함
 
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -54,10 +57,13 @@ function watch(page, tag) {
 }
 
 const seatSummary = (page) =>
-  page.evaluate(() => drinkcam.counter.seats.map((s) => ({ name: s.name, count: s.count, cx: s.cx })));
+  page.evaluate(() =>
+    drinkcam.counter.seats.map((s) => ({ name: s.name, count: s.count, counts: { ...s.counts }, cx: s.cx })),
+  );
 
-async function registerSeats(page, tag) {
+async function registerSeats(page, tag, { beforeDetect, beforeStart } = {}) {
   await page.waitForFunction(() => drinkcam.state.mode === 'setup', null, { timeout: 120_000 });
+  if (beforeDetect) await beforeDetect();
   await page.waitForFunction(() => drinkcam.state.liveFaces.length >= 3, null, { timeout: 30_000 });
   await page.click('#btn-detect');
   await page.waitForFunction(() => drinkcam.counter.seats.length >= 3, null, { timeout: 15_000 });
@@ -77,11 +83,19 @@ async function registerSeats(page, tag) {
   });
   for (let k = 0; k < 3; k++) await inputs.nth(order[k]).fill(names[k]);
   await page.screenshot({ path: join(out, `${tag}-1-setup.png`) });
+  if (beforeStart) await beforeStart();
   await page.click('#btn-setup-done');
   await page.waitForFunction(() => drinkcam.state.mode === 'counting');
 }
 
 const byName = (seats) => Object.fromEntries(seats.map((s) => [s.name, s.count]));
+const byDrink = (seats) => Object.fromEntries(seats.map((s) => [s.name, `소주${s.counts.soju}·맥주${s.counts.beer}`]));
+const autoEvents = (page) =>
+  page.evaluate(() =>
+    drinkcam.counter.events
+      .filter((e) => e.type === 'auto')
+      .map((e) => `${e.seatName}:${e.drink}(×${e.heightRatio?.toFixed(2)}, h/w ${e.aspect?.toFixed(2)})`),
+  );
 
 const browser = await chromium.launch({
   args: [
@@ -100,32 +114,56 @@ try {
     const page = await ctx.newPage();
     watch(page, 'file');
     await page.goto(`${BASE}/?local=1&video=/tests/e2e/fixtures/scene.webm`);
-    await registerSeats(page, 'file');
-    // 처음부터 다시 재생하며 1회분을 셈
-    await page.evaluate(() => {
-      const v = document.querySelector('#video');
-      v.loop = false;
-      v.currentTime = 0;
-      return v.play();
+    // 카운트 시작 전에 영상을 멈추고 처음으로 돌려 둠 → 카운트 시작 후 처음부터 1회분만 셈
+    await registerSeats(page, 'file', {
+      beforeStart: () =>
+        page.evaluate(async () => {
+          const v = document.querySelector('#video');
+          v.pause();
+          v.loop = false;
+          v.currentTime = 0;
+          await new Promise((r) => (v.seeking ? v.addEventListener('seeked', r, { once: true }) : r()));
+        }),
     });
+    await page.evaluate(() => document.querySelector('#video').play());
     await page.waitForFunction(() => document.querySelector('#video').currentTime > 5.2, null, { timeout: 30_000 });
     await page.screenshot({ path: join(out, 'file-2-counting.png') });
     await page.waitForFunction(() => document.querySelector('#video').ended, null, { timeout: 30_000 });
     await page.waitForTimeout(500);
     const seats = await seatSummary(page);
     const info = await page.evaluate(() => document.querySelector('#engine-info').textContent);
-    console.log('A. 영상 파일 모드 결과:', byName(seats), '|', info);
+    console.log('A. 영상 파일 모드 결과:', byDrink(seats), '|', info);
+    console.log('   자동 판정:', (await autoEvents(page)).join(', '));
     await page.click('#btn-log');
     await page.waitForTimeout(300);
     await page.screenshot({ path: join(out, 'file-3-log.png') });
-    assert.deepEqual(byName(seats), { 왼쪽: 1, 가운데: 0, 오른쪽: 1 });
+    assert.deepEqual(byDrink(seats), { 왼쪽: '소주1·맥주0', 가운데: '소주0·맥주0', 오른쪽: '소주0·맥주1' });
     const thumbs = await page.locator('#log-list img').count();
     assert.equal(thumbs, 2, '인증샷 2장이 기록에 있어야 함');
+    const total = await page.textContent('#total');
+    assert.equal(total, '🍶 1 · 🍺 1', `상단 합계 표시 (실제 ${total})`);
+
+    // 기록에서 종류 바꾸기: 가장 최근 기록(왼쪽 소주)을 맥주로 → 다시 소주로
+    await page.locator('#log-list button', { hasText: '🍺로 변경' }).first().click();
+    let left = (await seatSummary(page)).find((s) => s.name === '왼쪽');
+    assert.deepEqual(left.counts, { soju: 0, beer: 1 }, '소주→맥주로 바꾸기');
+    await page.locator('#log-list button', { hasText: '🍶로 변경' }).first().click();
+    left = (await seatSummary(page)).find((s) => s.name === '왼쪽');
+    assert.deepEqual(left.counts, { soju: 1, beer: 0 }, '다시 소주로');
 
     // 기록 취소 → 수 감소
     await page.locator('#log-list button', { hasText: '취소' }).first().click();
     const afterUndo = await page.evaluate(() => drinkcam.counter.total());
     assert.equal(afterUndo, 1, '취소하면 총 1잔');
+
+    // 점수판에서 이름을 누르면 그 사람 패널: 맥주 +1 → 2잔
+    await page.click('[data-close]:visible');
+    await page.locator('#scoreboard .chip', { hasText: '오른쪽' }).click();
+    await page.waitForSelector('#panel-seat:not([hidden])');
+    await page.locator('#seat-counters .drink-row', { hasText: '맥주' }).locator('button', { hasText: '+' }).click();
+    const right = (await seatSummary(page)).find((s) => s.name === '오른쪽');
+    assert.deepEqual(right.counts, { soju: 0, beer: 2 }, '직접 맥주 +1');
+    await page.screenshot({ path: join(out, 'file-4-seat.png') });
 
     // 새로고침 후 이어 하기 정보가 남아 있어야 함
     await page.goto(`${BASE}/?local=1`);
@@ -147,8 +185,16 @@ try {
     // 영상(12초)이 두 바퀴쯤 돌 때까지 기다림
     await page.waitForTimeout(26_000);
     await page.screenshot({ path: join(out, 'camera-2-counting.png') });
-    const seats = byName(await seatSummary(page));
-    console.log('B. 가짜 카메라 모드 결과:', seats);
+    const raw = await seatSummary(page);
+    const seats = byName(raw);
+    if (process.env.VERBOSE_EVENTS) console.log('before switch', Date.now() % 100000);
+    console.log('B. 가짜 카메라 모드 결과:', byDrink(raw));
+    console.log('   자동 판정:', (await autoEvents(page)).join(', '));
+    // 전면 카메라는 좌우반전이라 화면 왼쪽 = 영상 속 오른쪽 사람(맥주잔), 화면 오른쪽 = 소주잔 든 사람
+    const beerP = raw.find((s) => s.name === '왼쪽');
+    const sojuP = raw.find((s) => s.name === '오른쪽');
+    assert.equal(beerP.counts.soju, 0, '맥주잔 든 사람이 소주로 세지면 안 됨');
+    assert.equal(sojuP.counts.beer, 0, '소주잔 든 사람이 맥주로 세지면 안 됨');
     assert.equal(seats['가운데'], 0, '가운데 사람은 잔을 든 적이 없음');
     assert.ok(seats['왼쪽'] >= 1 && seats['왼쪽'] <= 3, `왼쪽 1~3잔 (실제 ${seats['왼쪽']})`);
     assert.ok(seats['오른쪽'] >= 1 && seats['오른쪽'] <= 3, `오른쪽 1~3잔 (실제 ${seats['오른쪽']})`);
@@ -159,8 +205,78 @@ try {
     await page.click('#btn-switch-camera');
     await page.waitForFunction(() => drinkcam.state.mode === 'setup' && document.querySelector('#video').videoWidth > 0);
     const after = byName(await seatSummary(page));
-    assert.deepEqual(after, seats, '카메라를 바꿔도 기록 유지');
+    if (process.env.VERBOSE_EVENTS) {
+      console.log(await page.evaluate(() => JSON.stringify(drinkcam.counter.events.map((e) => [e.seatName, e.type, e.drink, e.delta, e.at % 100000]))));
+    }
+    // 설정을 여는 동안에도 카운트는 계속되므로, 줄어들지 않았는지(기록 유지)와 자리 이름이 그대로인지 확인
+    assert.deepEqual(Object.keys(after).sort(), Object.keys(seats).sort(), '카메라를 바꿔도 자리 유지');
+    for (const k of Object.keys(seats)) {
+      assert.ok(after[k] >= seats[k], `카메라를 바꿔도 기록 유지 (${k}: ${seats[k]} → ${after[k]})`);
+    }
+    const consistent = await page.evaluate(() =>
+      drinkcam.counter.seats.every(
+        (s) => s.count === drinkcam.counter.events.filter((e) => e.seatId === s.id && !e.cancelled).reduce((n, e) => n + e.delta, 0),
+      ),
+    );
+    assert.ok(consistent, '자리별 잔 수와 기록이 일치');
     console.log('   카메라 전환 후:', after, '| 좌우반전:', await page.evaluate(() => drinkcam.state.mirrored));
+    await ctx.close();
+  }
+
+  // ── C. 카메라를 등지고 앉은 사람 ──
+  {
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+    const page = await ctx.newPage();
+    watch(page, 'back');
+    await page.goto(`${BASE}/?local=1&video=/tests/e2e/fixtures/scene_back.webm`);
+    await registerSeats(page, 'back', {
+      // 앞사람이 뒤돌아 카메라를 보는 0~2초 사이, 세 얼굴이 다 보일 때 멈추고 등록
+      beforeDetect: () =>
+        page.waitForFunction(
+          () => {
+            const v = document.querySelector('#video');
+            if (v.currentTime > 0.2 && v.currentTime < 1.8 && drinkcam.state.liveFaces.length >= 3) {
+              v.pause();
+              return true;
+            }
+            return false;
+          },
+          null,
+          { timeout: 60_000, polling: 50 },
+        ),
+      beforeStart: async () => {
+        // 앞사람(화면 오른쪽, 가장 큰 얼굴) 자리를 '🔄 등짐'으로
+        const idx = await page.evaluate(() => drinkcam.counter.seats.findIndex((s) => s.name === '오른쪽'));
+        await page.locator('#seat-list li').nth(idx).locator('button.turn').click();
+        const turned = await page.evaluate(() => drinkcam.counter.seats.filter((s) => s.turned).map((s) => s.name));
+        assert.deepEqual(turned, ['오른쪽'], '등짐 표시');
+        await page.evaluate(async () => {
+          const v = document.querySelector('#video');
+          v.loop = false;
+          v.currentTime = 0;
+          await new Promise((r) => (v.seeking ? v.addEventListener('seeked', r, { once: true }) : r()));
+        });
+      },
+    });
+    await page.evaluate(() => document.querySelector('#video').play());
+    // 등진 채 잔을 든 동안: 잔은 인식되지만 '얼굴 확인' 상태로 기다리고 세지 않아야 함
+    await page.waitForFunction(
+      () => drinkcam.state.tracks.some((t) => t.state === 'noface'),
+      null,
+      { timeout: 30_000, polling: 100 },
+    );
+    await page.screenshot({ path: join(out, 'back-2-no-face.png') });
+    const chip = await page.locator('#scoreboard .chip', { hasText: '오른쪽' }).textContent();
+    await page.waitForFunction(() => document.querySelector('#video').ended, null, { timeout: 30_000 });
+    await page.waitForTimeout(500);
+    const raw = await seatSummary(page);
+    console.log('C. 등지고 앉은 사람 결과:', byDrink(raw), '| 점수판:', chip.replace(/\s+/g, ' ').trim());
+    console.log('   자동 판정:', (await autoEvents(page)).join(', '));
+    if (process.env.VERBOSE_EVENTS) {
+      console.log(await page.evaluate(() => JSON.stringify(drinkcam.counter.events.map((e) => [e.seatName, e.label, e.score, e.box]))));
+    }
+    assert.deepEqual(byDrink(raw), { 왼쪽: '소주0·맥주0', 가운데: '소주0·맥주0', 오른쪽: '소주0·맥주1' });
+    assert.ok(chip.includes('🔄'), '등진 자리는 점수판에 🔄 표시');
     await ctx.close();
   }
 } catch (err) {

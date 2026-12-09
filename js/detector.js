@@ -45,6 +45,20 @@ async function createPair(mp, fileset, delegate, objectModel, log) {
   return { face, obj, delegate, faceModel };
 }
 
+/** 구역(픽셀 좌표)을 화면 안으로 자르고, 화면 가장자리가 아닌 면을 '잘렸을 수 있는 면'으로 표시 */
+function zonesToTiles(zones, W, H) {
+  const tiles = [];
+  for (const z of zones) {
+    const x = Math.max(0, Math.floor(z.x));
+    const y = Math.max(0, Math.floor(z.y));
+    const w = Math.min(W, Math.ceil(z.x + z.w)) - x;
+    const h = Math.min(H, Math.ceil(z.y + z.h)) - y;
+    if (w < 24 || h < 24) continue;
+    tiles.push({ x, y, w, h, inner: { left: x > 0, top: y > 0, right: x + w < W, bottom: y + h < H } });
+  }
+  return tiles;
+}
+
 function benchmark(task, canvas, runs = 3) {
   task.detect(canvas); // 첫 실행은 준비 시간이 섞여 있어 제외
   const t0 = performance.now();
@@ -191,19 +205,19 @@ export class Detectors {
    */
   detectCupsInZones(source, W, H, zones) {
     const t0 = performance.now();
-    const tiles = [];
-    for (const z of zones) {
-      const x = Math.max(0, Math.floor(z.x));
-      const y = Math.max(0, Math.floor(z.y));
-      const w = Math.min(W, Math.ceil(z.x + z.w)) - x;
-      const h = Math.min(H, Math.ceil(z.y + z.h)) - y;
-      if (w < 24 || h < 24) continue;
-      tiles.push({ x, y, w, h, inner: { left: x > 0, top: y > 0, right: x + w < W, bottom: y + h < H } });
-    }
-    const raw = this._runOnTiles(this.obj, source, tiles, 640);
+    const raw = this._runOnTiles(this.obj, source, zonesToTiles(zones, W, H), 640);
     const cups = nms(raw, { iouThreshold: 0.45, containThreshold: 0.75 });
     this.lastMs.cups = performance.now() - t0;
     return cups;
+  }
+
+  /**
+   * 얼굴 인식: 지정한 구역들만 잘라 확대해서 (원본 픽셀 좌표).
+   * 잔을 든 자리의 얼굴이 카메라 쪽을 보는지 빠르게 확인할 때 씁니다.
+   */
+  detectFacesInZones(source, W, H, zones, minScore = 0.5) {
+    const raw = this._runOnTiles(this.face, source, zonesToTiles(zones, W, H), 640).filter((d) => d.score >= minScore);
+    return nms(raw, { iouThreshold: 0.3, containThreshold: 0.6 });
   }
 
   close() {

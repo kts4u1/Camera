@@ -45,7 +45,8 @@ export const RESOURCES = useLocal ? local : remote;
 export const CUP_LABELS = ['cup', 'wine glass'];
 
 // 잔 인식 방식.
-//   seats: 등록된 자리마다 '잔 보여주는 구역'만 잘라 확대해서 인식 (기본·추천. 자리 수만큼 AI를 돌림)
+//   seats: 등록된 자리마다 '잔 보여주는 구역'을 잘라 확대해서 인식 (기본·추천. 자리마다 전체+좌우 절반 3번)
+//   seats-fast: 자리마다 전체 구역 1번만 (빠르지만 작은 소주잔을 놓칠 수 있음)
 //   나머지: 화면을 몇 조각으로 나눠 통째로 인식. 조각이 많을수록 작은 잔도 잡지만 느려집니다.
 export const CUP_GRIDS = {
   fast: [[1, 1]],
@@ -68,7 +69,11 @@ export const DEFAULT_SETTINGS = Object.freeze({
   raiseLimit: 1.8,
   reach: 4,
   ignoreAtMouth: true,
+  drinkMode: 'auto', // auto: 잔 크기로 소주/맥주 구분 · soju · beer: 모두 그 술로 셈
+  beerSizeRatio: 0.85, // 잔 높이 ÷ 얼굴 높이가 이 값 이상이면 맥주잔
+  requireFace: true, // 얼굴이 카메라 쪽을 볼 때만 셈 (등지거나 옆으로 앉은 사람은 돌아봐야 셈)
   // 앱 옵션
+  fill: true, // 가로 화면에서 영상을 화면에 꽉 채우기(위아래 조금 잘림)
   cupPrecision: 'seats',
   objectModel: 'lite0',
   fps: 6,

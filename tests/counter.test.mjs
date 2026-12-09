@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DrinkCounter } from '../js/counter.js';
+import { DrinkCounter, classifyGlass } from '../js/counter.js';
 
 // 단위: 픽셀 / 영상 세로. 1280×720 화면이면 가로는 0 ~ 1.78.
 const face = (cx, cy, w) => ({ x: cx - w / 2, y: cy - w * 0.6, w, h: w * 1.2, score: 0.9 });
@@ -18,15 +18,25 @@ function setup(options = {}) {
     face(0.4, 0.35, 0.15),
     face(0.9, 0.3, 0.12),
   ], 0);
+  counter.startCounting(-10_000); // 카운트는 테스트 시작 10초 전에 시작된 것으로
   const [A, B, C] = counter.seats;
   return { counter, A, B, C };
 }
 
-/** from~to(ms) 동안 FRAME_MS 간격으로 같은 인식 결과(또는 함수가 만든 결과)를 넣고, 발생한 이벤트를 모읍니다. */
-function run(counter, from, to, dets) {
+const seatFace = (seat) => ({ x: seat.cx - seat.fw / 2, y: seat.cy - seat.fh / 2, w: seat.fw, h: seat.fh, score: 0.9 });
+
+/**
+ * from~to(ms) 동안 FRAME_MS 간격으로 같은 인식 결과(또는 함수가 만든 결과)를 넣고, 발생한 이벤트를 모읍니다.
+ * 앱처럼 매 분석마다 얼굴도 확인합니다. faces: 얼굴이 카메라에 보이는 자리들 (기본: 모두)
+ */
+function run(counter, from, to, dets, { faces } = {}) {
+  // 카운트는 테스트 시작보다 한참 전에 시작된 것으로 (시작 직후의 '처음부터 있던 물체' 판정을 피함)
+  if (counter._countingSince == null) counter.startCounting(from - 10_000);
   const events = [];
   for (let t = from; t <= to; t += FRAME_MS) {
     const d = typeof dets === 'function' ? dets(t) : dets;
+    const visible = faces ?? counter.seats;
+    if (visible.length) counter.updateFaces(visible.map(seatFace), t);
     events.push(...counter.updateCups(d, t).events);
   }
   return events;
@@ -228,6 +238,7 @@ test('느린 기기(1초에 1번 분석)에서도 잔을 놓치지 않고 셈', 
   const events = [];
   for (let t = 0; t <= 6000; t += 1000) {
     const raised = t >= 3000 && t <= 5000;
+    counter.updateFaces(counter.seats.map(seatFace), t);
     events.push(...counter.updateCups([raised ? RAISED_B : TABLE_B], t).events);
   }
   assert.equal(events.length, 1);
@@ -274,8 +285,210 @@ test('잔 보여주는 구역: 들어 올린 잔은 안에, 테이블 위 잔 �
   assert.ok(z2.y + z2.h > before);
 });
 
+// ───────── 소주 / 맥주 구분 ─────────
+
+test('classifyGlass: 얼굴 대비 잔 크기로 소주/맥주 구분', () => {
+  // 얼굴 박스(약 11~12cm) 대비: 소주잔 ≈ 0.5~0.6, 맥주잔 ≈ 1.0~1.3 (기본 기준 0.85)
+  assert.equal(classifyGlass({ heightRatio: 0.5, aspect: 1.1 }).drink, 'soju'); // 소주잔
+  assert.equal(classifyGlass({ heightRatio: 0.7, aspect: 1.2 }).drink, 'soju'); // 카메라 쪽으로 내민 소주잔
+  assert.equal(classifyGlass({ heightRatio: 1.05, aspect: 1.7 }).drink, 'beer'); // 맥주잔
+  assert.equal(classifyGlass({ heightRatio: 1.3, aspect: 1.25 }).drink, 'beer'); // 500cc 손잡이 잔
+  // 경계 근처에서는 모양이 결정: 길쭉하면 맥주, 납작하면 소주
+  assert.equal(classifyGlass({ heightRatio: 0.78, aspect: 1.8 }).drink, 'beer');
+  assert.equal(classifyGlass({ heightRatio: 0.92, aspect: 1.0 }).drink, 'soju');
+  // 기준값을 바꾸면 판정도 바뀜
+  assert.equal(classifyGlass({ heightRatio: 0.9, aspect: 1.3 }).drink, 'beer');
+  assert.equal(classifyGlass({ heightRatio: 0.9, aspect: 1.3 }, 1.0).drink, 'soju');
+});
+
+// B 얼굴(fh=0.144) 옆으로 든 소주잔(높이 ≈ 얼굴의 0.38)과 맥주잔(≈ 0.9)
+const SOJU_B = cup(1.0, 0.42, 0.05, 0.055);
+const BEER_B = cup(1.02, 0.45, 0.07, 0.13);
+
+test('소주잔을 보여주면 소주 +1, 맥주잔을 보여주면 맥주 +1', () => {
+  const { counter, B } = setup({ cooldownMs: 3000 });
+  const [e1] = run(counter, 0, 1500, [SOJU_B]);
+  run(counter, 1666, 4000, [TABLE_B]);
+  const [e2] = run(counter, 4166, 6000, [BEER_B]);
+  assert.equal(e1.drink, 'soju');
+  assert.equal(e2.drink, 'beer');
+  assert.deepEqual(B.counts, { soju: 1, beer: 1 });
+  assert.equal(B.count, 2);
+  assert.deepEqual(counter.totals(), { soju: 1, beer: 1 });
+});
+
+test('거리가 달라도 같은 소주잔은 소주: 멀리 앉아 작게 보이는 맥주잔도 맥주', () => {
+  let wall = 0;
+  const counter = new DrinkCounter({}, { clock: () => wall++ });
+  // 가까운 사람(얼굴 0.3)과 먼 사람(얼굴 0.08)
+  counter.registerFaces([face(0.4, 0.45, 0.3), face(1.3, 0.3, 0.08)], 0);
+  const [near, far] = counter.seats;
+  // 가까운 사람의 소주잔은 화면에서 크게(0.14) 보이지만 얼굴 대비로는 작음(0.39)
+  run(counter, 0, 1500, [cup(0.65, 0.62, 0.12, 0.14)]);
+  // 먼 사람의 맥주잔은 화면에서 작게(0.085) 보이지만 얼굴 대비로는 큼(0.89)
+  run(counter, 0, 1500, [cup(1.38, 0.36, 0.045, 0.085)]);
+  assert.deepEqual(near.counts, { soju: 1, beer: 0 });
+  assert.deepEqual(far.counts, { soju: 0, beer: 1 });
+});
+
+test('잔 종류 고정(모두 소주) 설정이면 큰 잔도 소주로 셈', () => {
+  const { counter, B } = setup({ drinkMode: 'soju' });
+  run(counter, 0, 1500, [BEER_B]);
+  assert.deepEqual(B.counts, { soju: 1, beer: 0 });
+});
+
+test('인증 중인 잔의 종류 추정이 화면 표시용으로 제공됨', () => {
+  const { counter } = setup({ holdMs: 2000 });
+  const res = counter.updateCups([BEER_B], 0);
+  counter.updateCups([BEER_B], 166);
+  const view = counter.updateCups([BEER_B], 332).tracks[0];
+  assert.equal(res.tracks[0].state, 'holding');
+  assert.equal(view.drink, 'beer');
+  assert.ok(view.heightRatio > 0.8);
+});
+
+test('잘못 판정한 기록의 종류를 바꾸면 잔 수가 옮겨가고, 취소도 바뀐 종류에서 빠짐', () => {
+  const { counter, B } = setup();
+  const [ev] = run(counter, 0, 1500, [SOJU_B]);
+  assert.ok(counter.setEventDrink(ev.id, 'beer'));
+  assert.deepEqual(B.counts, { soju: 0, beer: 1 });
+  assert.equal(counter.setEventDrink(ev.id, 'beer'), false, '같은 종류로는 변화 없음');
+  counter.undoEvent(ev.id);
+  assert.deepEqual(B.counts, { soju: 0, beer: 0 });
+  assert.equal(B.count, 0);
+});
+
+test('수동 조정은 종류별로', () => {
+  const { counter, B } = setup();
+  counter.adjust(B.id, +1, 'beer');
+  counter.adjust(B.id, +1, 'beer');
+  counter.adjust(B.id, +1, 'soju');
+  assert.equal(counter.adjust(B.id, -1, 'soju')?.delta, -1);
+  assert.equal(counter.adjust(B.id, -1, 'soju'), null, '소주는 0 아래로 안 내려감');
+  assert.deepEqual(B.counts, { soju: 0, beer: 2 });
+  assert.equal(B.count, 2);
+});
+
+test('종류 구분 이전 형식으로 저장된 기록은 소주로 불러옴', () => {
+  const old = {
+    version: 1,
+    seats: [{ id: 's1', name: '민수', color: '#fff', cx: 0.5, cy: 0.3, fw: 0.1, fh: 0.12, count: 4 }],
+    events: [{ id: 'e1', type: 'auto', seatId: 's1', seatName: '민수', delta: 1, at: 1, cancelled: false }],
+  };
+  const c = DrinkCounter.fromJSON(old);
+  assert.deepEqual(c.seats[0].counts, { soju: 4, beer: 0 });
+  assert.equal(c.seats[0].count, 4);
+  assert.equal(c.events[0].drink, 'soju');
+});
+
+test('화면 방향이 바뀌면 얼굴 수가 같을 때 왼쪽부터 순서대로 자리를 다시 짝지음', () => {
+  const { counter, A, B, C } = setup();
+  counter.renameSeat(A.id, '지수');
+  counter.adjust(C.id, +1, 'beer');
+  // 세로 화면: 같은 사람들이 더 좁은 화면에 다른 위치·크기로 보임
+  const ok = counter.reassignByOrder([face(0.45, 0.6, 0.09), face(0.15, 0.62, 0.1), face(0.3, 0.55, 0.07)], 100);
+  assert.ok(ok);
+  assert.ok(Math.abs(A.cx - 0.15) < 1e-9 && Math.abs(B.cx - 0.3) < 1e-9 && Math.abs(C.cx - 0.45) < 1e-9);
+  assert.equal(A.name, '지수');
+  assert.deepEqual(C.counts, { soju: 0, beer: 1 });
+  assert.equal(counter.reassignByOrder([face(0.2, 0.5, 0.1)]), false, '수가 다르면 하지 않음');
+});
+
 test('신뢰도가 낮은 인식 결과는 무시', () => {
   const { counter } = setup({ minCupScore: 0.5 });
   const events = run(counter, 0, 2000, [cup(1.0, 0.42, 0.05, 0.08, 0.3)]);
   assert.equal(events.length, 0);
+});
+
+// ───────── 등지고 앉은 사람 / 옆모습 / 고정된 물체 ─────────
+
+test('얼굴이 안 보이면(등지고 앉음) 잔을 들어도 세지 않고, 뒤돌아 얼굴이 보이면 셈', () => {
+  const { counter, A, B, C } = setup();
+  // B는 등지고 앉아 얼굴이 안 보임(등록 때 한 번 뒤돌아봤던 것은 5초 전): A, C 얼굴만 보이는 상태로 잔을 듦
+  const e1 = run(counter, 5000, 7000, [RAISED_B], { faces: [A, C] });
+  assert.equal(e1.length, 0);
+  assert.equal(B.count, 0);
+  const view = counter.updateCups([RAISED_B], 7100).tracks[0];
+  assert.equal(view.state, 'noface', '얼굴을 기다리는 중으로 표시');
+  // 계속 들고 있는 채로 뒤돌아봄 → 바로 셈
+  const e2 = run(counter, 7200, 7700, [RAISED_B]);
+  assert.equal(e2.length, 1);
+  assert.equal(B.count, 1);
+});
+
+test('requireFace=false 면 얼굴이 안 보여도 셈', () => {
+  const { counter, A, B, C } = setup({ requireFace: false });
+  run(counter, 5000, 6500, [RAISED_B], { faces: [A, C] });
+  assert.equal(B.count, 1);
+});
+
+test('등지고 앉은 사람의 뒤통수 근처에 보이는 잔은 그 뒤에 앉아 얼굴이 보이는 사람 몫', () => {
+  // 카메라 쪽: 가까이 등지고 앉은 N(얼굴이 크고 아래쪽), 맞은편: 멀리 앉은 F
+  const counter = new DrinkCounter();
+  counter.registerFaces([face(0.8, 0.75, 0.3), face(0.95, 0.3, 0.1)], 0); // 처음에 N도 뒤돌아 등록
+  counter.startCounting(-10_000);
+  const N = counter.seats.find((s) => s.fw > 0.2);
+  const F = counter.seats.find((s) => s.fw < 0.2);
+  counter.setTurned(N.id, true);
+  // F가 든 잔(F 얼굴 크기에 맞는 잔)이 화면상 N 머리 쪽과 F 사이에 보임
+  run(counter, 0, 1500, [cup(1.0, 0.48, 0.06, 0.09)], { faces: [F] });
+  assert.equal(F.count, 1);
+  assert.equal(N.count, 0);
+  // N이 뒤돌아 큰 맥주잔을 들면 N 몫
+  run(counter, 10_000, 11_500, [cup(1.1, 0.85, 0.15, 0.36)], { faces: [N, F] });
+  assert.equal(N.count, 1);
+  assert.equal(N.counts.beer, 1);
+});
+
+test('카운트 시작 때부터 있던 잔처럼 보이는 물체(옷깃 등 오인식)는 세지 않음', () => {
+  const { counter, B } = setup();
+  counter.startCounting(0);
+  const events = run(counter, 0, 6000, [RAISED_B]);
+  assert.equal(events.length, 0);
+  assert.equal(B.count, 0);
+  // 그 물체가 있어도, 다른 위치에 새로 든 잔은 셈
+  run(counter, 6166, 8000, [RAISED_B, cup(1.05, 0.5, 0.05, 0.06)]);
+  assert.equal(B.count, 1);
+});
+
+test('점수가 낮아 안 세던 물체가 한 자리에 오래 있다가 점수가 올라가도 세지 않음', () => {
+  const { counter, B } = setup();
+  run(counter, 0, 5000, [{ ...RAISED_B, score: 0.2 }]); // 기준(0.3) 미만으로 계속 보임
+  const events = run(counter, 5166, 8000, [RAISED_B]);
+  assert.equal(events.length, 0);
+  assert.equal(B.count, 0);
+});
+
+test('돌아앉은 자리 표시는 저장·불러오기에 유지됨', () => {
+  const { counter, B } = setup();
+  counter.setTurned(B.id, true);
+  const copy = DrinkCounter.fromJSON(JSON.parse(JSON.stringify(counter.toJSON())));
+  assert.equal(copy.getSeat(B.id).turned, true);
+  assert.equal(copy.seats.filter((s) => s.turned).length, 1);
+});
+
+test('잔을 들고 있는데 얼굴이 안 보이는 자리는 얼굴 확인 대상', () => {
+  const { counter, A, B, C } = setup();
+  run(counter, 2500, 2800, [RAISED_B], { faces: [A, C] });
+  assert.deepEqual(counter.seatsNeedingFace(3000).map((s) => s.id), [B.id]);
+  counter.updateFaces([seatFace(B)], 3000);
+  assert.deepEqual(counter.seatsNeedingFace(3000), []);
+});
+
+test('카운트 시작 때 들고 있던 잔도, 내려놨다가 다시 들면 셈', () => {
+  const { counter, B } = setup();
+  counter.startCounting(0);
+  run(counter, 0, 3000, [RAISED_B]); // 시작할 때부터 들고 있음 → 무시
+  assert.equal(B.count, 0);
+  run(counter, 3166, 12_000, [TABLE_B]); // 내려놓고 한동안(6초 넘게) 그 자리에서 사라짐
+  run(counter, 12_166, 14_000, [RAISED_B]); // 같은 자리에 다시 듦
+  assert.equal(B.count, 1);
+});
+
+test('잠깐(몇 초) 사라졌다 다시 나타나는 고정 물체는 계속 무시', () => {
+  const { counter, B } = setup();
+  counter.startCounting(0);
+  // 시작 때부터 있던 오인식이 3초씩 끊겼다 나타나기를 반복
+  run(counter, 0, 20_000, (t) => (Math.floor(t / 3000) % 2 === 0 ? [RAISED_B] : []));
+  assert.equal(B.count, 0);
 });

@@ -72,6 +72,8 @@ button small { display: block; font-weight: 400; font-size: 12px; opacity: 0.75;
   height: 100%;
 }
 #video { object-fit: contain; }
+/* 가로 화면 꽉 채우기: 남는 검은 여백 없이 화면을 채우고 위아래를 조금 자름 (app.js 의 view() 와 같은 규칙) */
+#video.cover { object-fit: cover; }
 #video.mirrored { transform: scaleX(-1); }
 #overlay { touch-action: none; }
 body:not([data-mode='setup']) #overlay { pointer-events: none; }
@@ -167,19 +169,22 @@ body:not([data-mode='counting']) .total { display: none; }
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 6px 6px 12px;
+  gap: 10px;
+  min-height: 0;
+  padding: 6px 14px;
   border-radius: 999px;
   background: rgba(20, 22, 28, 0.88);
   border: 2px solid var(--seat);
+  text-align: left;
   transition: transform 0.2s, background 0.2s;
 }
 .chip.flash { transform: scale(1.08); background: color-mix(in srgb, var(--seat) 35%, #14161c); }
 .chip.away { opacity: 0.6; }
 .chip .name { font-weight: 700; max-width: 7em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chip .away-tag { font-size: 11px; color: var(--muted); }
-.chip .count { font-size: 22px; font-weight: 900; min-width: 1.6em; text-align: center; color: var(--seat); }
-.chip button { min-height: 34px; min-width: 34px; padding: 0; border-radius: 999px; font-weight: 800; }
+.chip .cnt { display: flex; align-items: baseline; gap: 2px; font-size: 15px; white-space: nowrap; }
+.chip .cnt b { font-size: 22px; font-weight: 900; color: var(--seat); min-width: 0.7em; text-align: center; }
+.chip .cnt.zero { opacity: 0.4; }
 
 /* 모드별 표시 (#topbar, #scoreboard 의 display 지정보다 우선해야 하므로 !important) */
 body:not([data-mode='setup']):not([data-mode='counting']) .only-live { display: none !important; }
@@ -306,9 +311,24 @@ body:not([data-mode='counting']) .only-counting { display: none !important; }
 .seat-item .meta { font-size: 12px; color: var(--muted); white-space: nowrap; }
 .seat-item button { min-height: 40px; min-width: 40px; padding: 0; }
 
-.summary { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; margin: 10px 0; font-size: 15px; }
-.summary .n { font-weight: 800; text-align: right; }
+.summary { display: grid; grid-template-columns: 1fr auto auto; gap: 4px 14px; margin: 10px 0; font-size: 15px; }
+.summary .n { font-weight: 800; text-align: right; white-space: nowrap; }
+.summary .head { font-size: 12px; color: var(--muted); text-align: right; }
 .summary .total-row { border-top: 1px solid var(--line); padding-top: 6px; font-weight: 800; }
+.summary .bottles { grid-column: 1 / -1; font-size: 12.5px; color: var(--muted); text-align: right; }
+
+.drink-counters { display: flex; flex-direction: column; gap: 10px; margin: 12px 0; }
+.drink-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.06);
+}
+.drink-row .label { flex: 1; font-size: 17px; font-weight: 700; }
+.drink-row .n { font-size: 28px; font-weight: 900; min-width: 1.6em; text-align: center; color: var(--seat, var(--accent)); }
+.drink-row button { min-width: 48px; min-height: 48px; padding: 0; border-radius: 999px; font-size: 22px; font-weight: 800; }
 
 .log-list { list-style: none; padding: 0; margin: 8px 0; display: flex; flex-direction: column; gap: 8px; }
 .log-item {
@@ -335,7 +355,9 @@ body:not([data-mode='counting']) .only-counting { display: none !important; }
 .log-item .info { flex: 1; min-width: 0; }
 .log-item .what { font-weight: 700; }
 .log-item .when { font-size: 12px; color: var(--muted); }
-.log-item button { min-height: 36px; padding: 6px 10px; font-size: 13px; }
+.log-item .btns { display: flex; flex-direction: column; gap: 4px; flex: 0 0 auto; }
+.log-item button { min-height: 34px; padding: 4px 10px; font-size: 13px; }
+.log-item .drink-tag { font-size: 12px; color: var(--muted); }
 
 .setting { display: block; margin: 12px 0; }
 .setting > span { display: flex; justify-content: space-between; gap: 8px; font-size: 14px; }
@@ -361,8 +383,12 @@ body:not([data-mode='counting']) .only-counting { display: none !important; }
   #topbar { padding-top: calc(4px + var(--safe-top)); padding-bottom: 4px; }
   .hint { font-size: 12px; padding: 6px 12px; bottom: calc(70px + var(--safe-bottom)); }
   .toast { font-size: 18px; padding: 10px 16px; }
-  .chip { padding: 4px 4px 4px 10px; }
-  .chip .count { font-size: 18px; }
-  .chip button { min-height: 30px; min-width: 30px; }
+  .chip { padding: 3px 12px; gap: 8px; }
+  .chip .cnt b { font-size: 18px; }
   #scoreboard { padding-top: 6px; padding-bottom: calc(6px + var(--safe-bottom)); }
 }
+
+.chip.selected { box-shadow: 0 0 0 3px color-mix(in srgb, var(--seat) 60%, transparent); }
+button.ghost.on { background: rgba(255, 212, 59, 0.25); }
+.seat-item button.turn { min-width: 0; padding: 0 10px; font-size: 13px; white-space: nowrap; background: rgba(255, 255, 255, 0.08); }
+.seat-item button.turn.on { background: rgba(255, 169, 77, 0.25); color: #ffc078; }
