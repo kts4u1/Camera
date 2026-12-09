@@ -12,7 +12,8 @@
 //      holdMs 동안 거의 움직이지 않으면 "빈 잔을 보여줬다"고 보고 그 자리 사람에게 +1 합니다.
 //   4. 중복 방지: 한 번 센 잔은 내려놓았다가(rearmMs) 다시 들어야 또 셀 수 있고,
 //      같은 사람은 cooldownMs 안에 두 번 세지 않습니다.
-//   5. 얼굴 확인(requireFace): 잔을 들 때 그 자리의 얼굴이 카메라 쪽을 보고 있어야 셉니다.
+//   5. 카메라 보기 확인(requireFace): 잔을 든 사람의 얼굴이 카메라 쪽을 보고 있는 동안에만 인증 시간이 흐릅니다.
+//      건배할 때처럼 잔을 들고 서로 마주 보는 사람은 세지 않고(원도 안 뜸), 카메라를 보며 잔을 든 사람만 셉니다.
 //      카메라를 등지고 앉은 사람·옆모습만 보이는 사람도 뒤돌아(고개를 돌려) 얼굴과 잔을 함께 보여주면 셀 수 있고,
 //      얼굴이 안 보이는 자리 근처에서 다른 사람이 든 잔이 잘못 세지는 것도 막습니다.
 //   6. 고정된 물체 무시: 처음부터 있었거나 한 자리에 오래 있는 '잔처럼 보이는 것'(옷깃·벽 장식 등 오인식)은 세지 않습니다.
@@ -20,8 +21,8 @@
 import { center, iou } from './geometry.js';
 
 export const DEFAULT_OPTIONS = Object.freeze({
-  /** 잔을 들고 있어야 인증되는 시간(ms) */
-  holdMs: 800,
+  /** 잔을 들고(카메라를 보면서) 있어야 인증되는 시간(ms) */
+  holdMs: 500,
   /** 같은 사람이 다시 카운트될 수 있을 때까지의 최소 간격(ms) */
   cooldownMs: 8000,
   /** 이 점수보다 낮은 잔 인식 결과는 무시 */
@@ -51,6 +52,13 @@ export const DEFAULT_OPTIONS = Object.freeze({
   requireFace: true,
   /** '얼굴이 보인다'로 인정하는 최근 시간(ms). 분석이 느린 기기에서는 자동으로 늘어남 */
   faceRecentMs: 1500,
+  /** 카메라를 보는 얼굴이 이 시간(ms) 안에 잡혔으면 '카메라를 보는 중'으로 봄 (분석이 느리면 그만큼 늘림) */
+  lookMs: 700,
+  /**
+   * 얼굴이 이만큼까지 돌아가 있어도 '카메라를 본다'고 봄. 코끝이 두 눈 가운데에서 벗어난 정도(눈 사이 거리 기준)로,
+   * 정면 ≈ 0, 고개를 30° 돌리면 ≈ 0.3, 45° ≈ 0.5 정도.
+   */
+  maxYaw: 0.45,
   /** 같은 자리에서 이 시간(ms) 넘게 보인 물체는 '고정된 물체(오인식)'로 보고 세지 않음 */
   staticMs: 4000,
   /** 카운트 시작 후 이 시간(ms) 안에 이미 있던 물체도 고정된 물체로 봄 (카운트 시작 전부터 있던 것) */
@@ -167,6 +175,8 @@ export class DrinkCounter {
       counts: { soju: 0, beer: 0 },
       turned: false, // 카메라를 등지거나 옆으로 앉아 평소 얼굴이 안 보이는 자리
       lastSeenAt: null,
+      lastLookAt: null,
+      lastYaw: null,
       lastCountAt: -Infinity,
     };
   }
@@ -283,8 +293,23 @@ export class DrinkCounter {
       seat.fw += (g.fw - seat.fw) * a;
       seat.fh += (g.fh - seat.fh) * a;
       seat.lastSeenAt = now;
+      // 고개를 돌린 얼굴이 잡히면 바로 '안 보는 중'. 얼굴을 잠깐 못 찾은 것은 lookMs 동안 봐 줌 (isLooking)
+      const face = faces[fi];
+      seat.lastYaw = face.yaw ?? null;
+      seat.lastLookAt = this.faceLooks(face) ? now : null;
     }
     return matches.length;
+  }
+
+  /** 얼굴이 카메라 쪽을 보는지 (방향 정보가 없는 얼굴은 본다고 봄) */
+  faceLooks(face) {
+    return face.yaw == null || Math.abs(face.yaw) <= this.options.maxYaw;
+  }
+
+  /** 방금 잡힌 얼굴이 카메라를 보고 있었는지. 얼굴 인식이 잠깐 놓친 건 분석 속도에 맞춰 봐 줌 */
+  isLooking(seat, now) {
+    const limit = Math.max(this.options.lookMs, (this._interval ?? 0) * 1.5);
+    return seat.lastLookAt != null && now - seat.lastLookAt <= limit;
   }
 
   isPresent(seat, now) {
@@ -298,15 +323,15 @@ export class DrinkCounter {
   }
 
   /**
-   * 얼굴 확인이 필요한 자리: 잔을 들고 있는데 얼굴이 최근에 안 보인 자리.
-   * 앱은 이 자리들 주변만 얼굴 인식을 더 자주 돌려서, 돌아보는 순간을 바로 잡습니다.
+   * 얼굴 확인이 필요한 자리: 잔을 들고 있는 자리.
+   * 앱은 이 자리들 주변만 매번 얼굴 인식을 돌려서, 카메라를 보는지 계속 확인하고 돌아보는 순간을 바로 잡습니다.
    */
-  seatsNeedingFace(now) {
+  seatsNeedingFace() {
     if (!this.options.requireFace) return [];
     const ids = new Set(
       this.tracks.filter((t) => t.seatId && (t.state === 'holding' || t.state === 'noface')).map((t) => t.seatId),
     );
-    return this.seats.filter((s) => ids.has(s.id) && !this.faceRecent(s, now));
+    return this.seats.filter((s) => ids.has(s.id));
   }
 
   /** 카운트를 시작할 때 호출: 잔 추적과 고정 물체 기록을 새로 시작 */
@@ -543,6 +568,8 @@ export class DrinkCounter {
       else if (atMouth) state = 'mouth';
       else if (t.moved / seat.fw > o.maxMove) state = 'moving';
       else if (this._isStatic(t.box)) state = 'static';
+      // 카메라를 보고 있지 않으면(건배하며 서로 보는 중, 등진 사람 등) 인증 시간이 흐르지 않음
+      else if (o.requireFace && !this.isLooking(seat, now)) state = 'noface';
       else {
         showing = true;
         state = 'holding';
@@ -582,11 +609,6 @@ export class DrinkCounter {
     t.state = 'holding';
     // 시간도 채우고, 최소 두 번은 들고 있는 모습이 잡혀야 인증 (한 프레임 오인식 방지)
     if (now - t.holdStart < o.holdMs || t.holdSightings < 2) return null;
-    // 얼굴이 카메라 쪽을 봐야 인증 (등지고 앉은 사람은 뒤돌아봐야 셈). 얼굴이 보일 때까지 기다림
-    if (o.requireFace && !this.faceRecent(seat, now)) {
-      t.state = 'noface';
-      return null;
-    }
 
     t.counted = true;
     if (now - seat.lastCountAt < o.cooldownMs) {
@@ -633,7 +655,7 @@ export class DrinkCounter {
       label: t.label,
       seatId: t.seatId,
       state: t.state,
-      progress: t.state === 'noface' ? 1 : progress,
+      progress,
       stale: now - t.lastSeen > 0,
       heightRatio: seat ? t.box.h / seat.fh : null,
       drink: t.state === 'counted' && t.drink ? t.drink : active ? this.guessDrink(t).drink : null,
@@ -736,7 +758,7 @@ export class DrinkCounter {
     counter.seats = (data.seats ?? []).map((s) => {
       // 종류 구분 이전에 저장된 기록은 모두 소주로 취급
       const counts = s.counts ? { soju: s.counts.soju ?? 0, beer: s.counts.beer ?? 0 } : { soju: s.count ?? 0, beer: 0 };
-      return { ...s, counts, count: counts.soju + counts.beer, turned: !!s.turned, lastSeenAt: null, lastCountAt: -Infinity };
+      return { ...s, counts, count: counts.soju + counts.beer, turned: !!s.turned, lastSeenAt: null, lastLookAt: null, lastYaw: null, lastCountAt: -Infinity };
     });
     counter.events = (data.events ?? []).map((e) => ({ ...e, drink: DRINKS[e.drink] ? e.drink : 'soju' }));
     return counter;

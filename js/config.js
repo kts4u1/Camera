@@ -63,7 +63,7 @@ export const FACE_GRIDS = {
 
 export const DEFAULT_SETTINGS = Object.freeze({
   // DrinkCounter 판정 옵션 (counter.js 참고)
-  holdMs: 800,
+  holdMs: 500,
   cooldownMs: 8000,
   minCupScore: 0.3,
   raiseLimit: 1.8,
@@ -71,7 +71,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   ignoreAtMouth: true,
   drinkMode: 'auto', // auto: 잔 크기로 소주/맥주 구분 · soju · beer: 모두 그 술로 셈
   beerSizeRatio: 0.85, // 잔 높이 ÷ 얼굴 높이가 이 값 이상이면 맥주잔
-  requireFace: true, // 얼굴이 카메라 쪽을 볼 때만 셈 (등지거나 옆으로 앉은 사람은 돌아봐야 셈)
+  requireFace: true, // 카메라를 보면서 잔을 든 사람만 셈 (건배하며 서로 보는 중이면 안 셈, 등진 사람은 돌아봐야 셈)
+  maxYaw: 0.45, // 얼굴이 이만큼 돌아가 있어도 카메라를 본다고 봄 (counter.js 참고)
   // 앱 옵션
   fill: true, // 가로 화면에서 영상을 화면에 꽉 채우기(위아래 조금 잘림)
   cupPrecision: 'seats',

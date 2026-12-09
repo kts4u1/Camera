@@ -175,7 +175,7 @@
             </li>
             <li>
               <span class="num">3</span>
-              <div><b>빈 잔 1초 보여주기</b><span>얼굴과 빈 잔이 함께 보이게 가슴 높이로 들면 +1. 잔 크기로 🍶·🍺를 구분해요.</span></div>
+              <div><b>카메라 보며 빈 잔 들기</b><span>카메라를 보면서 빈 잔을 가슴 높이로 잠깐(0.5초) 들면 +1. 잔 크기로 🍶·🍺를 구분해요.</span></div>
             </li>
           </ol>
 
@@ -183,7 +183,8 @@
             <summary>이런 것도 돼요</summary>
             <ul>
               <li><span aria-hidden="true">🚻</span><span>화장실에 다녀와도 괜찮아요. 얼굴이 아니라 <b>자리 위치</b>로 사람을 구분해요.</span></li>
-              <li><span aria-hidden="true">🔄</span><span>등지고 앉은 사람은 뒤돌아서, 옆모습만 보이는 사람은 고개를 돌려서 <b>얼굴과 잔을 함께</b> 보여주면 세요.</span></li>
+              <li><span aria-hidden="true">🥂</span><span>건배할 때처럼 잔을 들고 서로 마주 보는 사람은 세지 않아요. <b>카메라를 보면서</b> 잔을 든 사람만 세요.</span></li>
+              <li><span aria-hidden="true">🔄</span><span>등지고 앉은 사람은 뒤돌아서, 옆모습만 보이는 사람은 고개를 돌려서 <b>카메라를 보며</b> 잔을 들면 세요.</span></li>
               <li><span aria-hidden="true">↩️</span><span>잘못 세었으면 기록에서 바로 취소하거나 소주↔맥주로 바꿀 수 있어요.</span></li>
               <li><span aria-hidden="true">🔁</span><span>폰을 세로↔가로로 돌려도 이름과 잔 수가 그대로 따라가요.</span></li>
             </ul>
@@ -325,7 +326,12 @@
       </label>
       <label class="setting check">
         <input type="checkbox" data-setting="requireFace" />
-        <span>얼굴이 카메라를 볼 때만 세기 (등진 사람은 뒤돌아 보여줘야 셈 · 옆 사람 잔이 잘못 세지는 걸 막아요)</span>
+        <span>카메라를 보면서 잔을 든 사람만 세기 (건배하며 서로 보는 중이면 안 셈 · 등진 사람은 뒤돌아 보여줘야 셈)</span>
+      </label>
+      <label class="setting">
+        <span>카메라를 본다고 볼 얼굴 방향 <output data-for="maxYaw"></output></span>
+        <input type="range" data-setting="maxYaw" min="0.2" max="0.9" step="0.05" />
+        <small class="muted">고개를 이만큼 돌려도 카메라를 보는 걸로 쳐요. 카메라를 보는데도 안 세어지면 키우고, 건배할 때 세어지면 줄이세요.</small>
       </label>
 
       <h3>술 종류</h3>

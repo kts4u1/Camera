@@ -44,14 +44,19 @@ const SETTINGS_KEY = 'drinkcam.settings.v1';
 const SESSION_KEY = 'drinkcam.session.v1';
 const COUNTER_KEYS = [
   'holdMs', 'cooldownMs', 'minCupScore', 'raiseLimit', 'reach', 'ignoreAtMouth', 'drinkMode', 'beerSizeRatio', 'requireFace',
+  'maxYaw',
 ];
+// 저장된 설정의 형식 버전. 기본값이 바뀌었을 때, 사용자가 손대지 않은(예전 기본값 그대로인) 값만 새 기본값으로 바꿔요.
+const SETTINGS_VERSION = 2;
 const DRINK_KEYS = Object.keys(DRINKS); // ['soju', 'beer']
 
 function loadSettings() {
   try {
-    return { ...DEFAULT_SETTINGS, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') };
+    const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}');
+    if ((saved.version ?? 1) < 2 && saved.holdMs === 800) delete saved.holdMs; // 기본값 0.8초 → 0.5초
+    return { ...DEFAULT_SETTINGS, ...saved, version: SETTINGS_VERSION };
   } catch {
-    return { ...DEFAULT_SETTINGS };
+    return { ...DEFAULT_SETTINGS, version: SETTINGS_VERSION };
   }
 }
 
@@ -219,10 +224,12 @@ function showModeHint() {
     );
   } else if (state.mode === 'counting') {
     const turned = state.counter.seats.some((st) => st.turned);
+    const sec = `${(state.settings.holdMs / 1000).toFixed(1)}초`;
+    const look = state.settings.requireFace ? '카메라를 보면서 ' : '';
     showHint(
       turned
-        ? '얼굴이 카메라를 보게 한 채 빈 잔을 가슴~어깨 높이로 1초간 · 등진 사람은 뒤돌아서 🍶🍺'
-        : '다 마신 빈 잔을 가슴~어깨 높이로 들어 카메라에 1초간 보여주세요 🍶🍺',
+        ? `${look}빈 잔을 가슴~어깨 높이로 ${sec}간 · 등진 사람은 뒤돌아서 🍶🍺`
+        : `다 마신 빈 잔을 ${look}가슴~어깨 높이로 ${sec}간 들어 주세요 🍶🍺`,
     );
   } else {
     els.hint.hidden = true;
@@ -366,7 +373,7 @@ async function reloadDetectors() {
 }
 
 function toUnits(b, H) {
-  return { x: b.x / H, y: b.y / H, w: b.w / H, h: b.h / H, score: b.score, label: b.label };
+  return { x: b.x / H, y: b.y / H, w: b.w / H, h: b.h / H, score: b.score, label: b.label, yaw: b.yaw };
 }
 
 /** 자리별 '잔 보여주는 구역'을 픽셀 좌표로 */
@@ -534,7 +541,7 @@ function process(now) {
 
 /**
  * 카운트용 분석 한 번을 조각 목록으로 준비:
- *  - 잔을 들고 있는데 얼굴이 최근에 안 보인 자리(등진 사람 등)는 그 주변 얼굴 확인 → 뒤돌아보는 순간을 바로 잡아서 셈
+ *  - 잔을 든 자리는 그 주변 얼굴을 매번 확인 → 카메라를 보는지 계속 확인하고, 뒤돌아보는 순간을 바로 잡음
  *  - 자리별 '잔 보여주는 구역'(또는 화면 격자)의 잔 인식
  */
 function startCountJob(now, W, H) {
@@ -885,6 +892,16 @@ function draw(now) {
       ctx.strokeRect(r.x, r.y, r.w, r.h);
     }
     ctx.setLineDash([]);
+    if (debug) {
+      // 얼굴 방향: 0 에 가까울수록 정면. 초록 = 카메라를 보는 중으로 판정
+      ctx.font = '700 12px sans-serif';
+      for (const f of state.liveFaces) {
+        if (f.yaw == null) continue;
+        const r = boxToScreen(f, v);
+        ctx.fillStyle = Math.abs(f.yaw) <= state.settings.maxYaw ? '#69db7c' : '#ffa94d';
+        ctx.fillText(`방향 ${f.yaw >= 0 ? '+' : ''}${f.yaw.toFixed(2)}`, r.x, r.y + r.h + 14);
+      }
+    }
   }
 
   // 자리
@@ -960,12 +977,13 @@ function draw(now) {
   // 잔 추적 상태
   const STATE_KO = {
     idle: '범위 밖', low: '테이블', mouth: '마시는 중', moving: '움직임', static: '고정 물체',
-    holding: '인증 중', noface: '얼굴 확인', counted: '완료', cooldown: '대기',
+    holding: '인증 중', noface: '카메라 안 봄', counted: '완료', cooldown: '대기',
   };
   for (const t of state.tracks) {
     const r = boxToScreen(t.box, v);
     const seat = t.seatId ? state.counter.getSeat(t.seatId) : null;
-    const active = t.state === 'holding' || t.state === 'noface' || t.state === 'counted' || t.state === 'cooldown';
+    // 카메라를 안 보고 잔을 든 사람(건배 중 등)은 원도 문구도 띄우지 않음 → 카메라를 보며 잔을 든 사람만 안내
+    const active = t.state === 'holding' || t.state === 'counted' || t.state === 'cooldown';
     if (!active) {
       ctx.lineWidth = 1.5;
       ctx.strokeStyle = 'rgba(255,255,255,0.35)';
@@ -1001,16 +1019,14 @@ function draw(now) {
     ctx.beginPath();
     ctx.arc(cx, cy, rad, 0, Math.PI * 2);
     ctx.stroke();
-    ctx.strokeStyle =
-      t.state === 'counted' ? '#69db7c' : t.state === 'cooldown' ? '#adb5bd' : t.state === 'noface' ? '#ffa94d' : color;
+    ctx.strokeStyle = t.state === 'counted' ? '#69db7c' : t.state === 'cooldown' ? '#adb5bd' : color;
     ctx.beginPath();
     ctx.arc(cx, cy, rad, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * t.progress);
     ctx.stroke();
     const d = DRINKS[t.drink];
     if (t.state === 'counted') drawLabel(ctx, `✓ ${d ? `${d.icon} ${d.label} ` : ''}+1`, cx, cy - rad - 4, '#69db7c');
     else if (t.state === 'cooldown') drawLabel(ctx, '이미 셌어요', cx, cy - rad - 4, '#adb5bd');
-    else if (t.state === 'noface') drawLabel(ctx, '🙂 얼굴을 카메라 쪽으로', cx, cy - rad - 4, '#ffa94d');
-    else if (d) drawLabel(ctx, `${d.icon} ${d.label}`, cx, cy - rad - 4, color);
+    else drawLabel(ctx, `그대로 들고 계세요${d ? ` · ${d.icon} ${d.label}` : ''}`, cx, cy - rad - 4, color);
     if (debug && t.heightRatio != null) {
       ctx.fillStyle = '#fff';
       ctx.font = '700 12px sans-serif';
@@ -1439,6 +1455,7 @@ function onOverlayTap(e) {
 function formatSetting(key, val) {
   switch (key) {
     case 'holdMs': return `${(val / 1000).toFixed(1)}초`;
+    case 'maxYaw': return `약 ${Math.round((Math.atan(val / 0.55) * 180) / Math.PI)}°`; // 코 높이 ≈ 눈 사이 거리의 0.55배로 어림
     case 'cooldownMs': return `${Math.round(val / 1000)}초`;
     case 'minCupScore': return `${Math.round(val * 100)}%`;
     case 'raiseLimit': return `×${Number(val).toFixed(1)}`;

@@ -29,14 +29,16 @@ const seatFace = (seat) => ({ x: seat.cx - seat.fw / 2, y: seat.cy - seat.fh / 2
  * from~to(ms) 동안 FRAME_MS 간격으로 같은 인식 결과(또는 함수가 만든 결과)를 넣고, 발생한 이벤트를 모읍니다.
  * 앱처럼 매 분석마다 얼굴도 확인합니다. faces: 얼굴이 카메라에 보이는 자리들 (기본: 모두)
  */
-function run(counter, from, to, dets, { faces } = {}) {
+function run(counter, from, to, dets, { faces, yaw } = {}) {
   // 카운트는 테스트 시작보다 한참 전에 시작된 것으로 (시작 직후의 '처음부터 있던 물체' 판정을 피함)
   if (counter._countingSince == null) counter.startCounting(from - 10_000);
   const events = [];
   for (let t = from; t <= to; t += FRAME_MS) {
     const d = typeof dets === 'function' ? dets(t) : dets;
     const visible = faces ?? counter.seats;
-    if (visible.length) counter.updateFaces(visible.map(seatFace), t);
+    // yaw: 얼굴 방향 (0 = 카메라를 봄). 숫자 또는 (자리, 시각) => 숫자
+    const mk = (seat) => (yaw == null ? seatFace(seat) : { ...seatFace(seat), yaw: typeof yaw === 'function' ? yaw(seat, t) : yaw });
+    if (visible.length) counter.updateFaces(visible.map(mk), t);
     events.push(...counter.updateCups(d, t).events);
   }
   return events;
@@ -338,9 +340,12 @@ test('잔 종류 고정(모두 소주) 설정이면 큰 잔도 소주로 셈', (
 });
 
 test('인증 중인 잔의 종류 추정이 화면 표시용으로 제공됨', () => {
-  const { counter } = setup({ holdMs: 2000 });
+  const { counter, B } = setup({ holdMs: 2000 });
+  counter.updateFaces([seatFace(B)], 0);
   const res = counter.updateCups([BEER_B], 0);
+  counter.updateFaces([seatFace(B)], 166);
   counter.updateCups([BEER_B], 166);
+  counter.updateFaces([seatFace(B)], 332);
   const view = counter.updateCups([BEER_B], 332).tracks[0];
   assert.equal(res.tracks[0].state, 'holding');
   assert.equal(view.drink, 'beer');
@@ -410,8 +415,8 @@ test('얼굴이 안 보이면(등지고 앉음) 잔을 들어도 세지 않고, 
   assert.equal(B.count, 0);
   const view = counter.updateCups([RAISED_B], 7100).tracks[0];
   assert.equal(view.state, 'noface', '얼굴을 기다리는 중으로 표시');
-  // 계속 들고 있는 채로 뒤돌아봄 → 바로 셈
-  const e2 = run(counter, 7200, 7700, [RAISED_B]);
+  // 계속 들고 있는 채로 뒤돌아봄 → 카메라를 본 채로 holdMs(0.5초) 지나면 셈
+  const e2 = run(counter, 7200, 7900, [RAISED_B]);
   assert.equal(e2.length, 1);
   assert.equal(B.count, 1);
 });
@@ -467,12 +472,58 @@ test('돌아앉은 자리 표시는 저장·불러오기에 유지됨', () => {
   assert.equal(copy.seats.filter((s) => s.turned).length, 1);
 });
 
-test('잔을 들고 있는데 얼굴이 안 보이는 자리는 얼굴 확인 대상', () => {
+test('잔을 들고 있는 자리는 매번 얼굴(카메라를 보는지) 확인 대상, 내려놓으면 제외', () => {
   const { counter, A, B, C } = setup();
   run(counter, 2500, 2800, [RAISED_B], { faces: [A, C] });
-  assert.deepEqual(counter.seatsNeedingFace(3000).map((s) => s.id), [B.id]);
-  counter.updateFaces([seatFace(B)], 3000);
-  assert.deepEqual(counter.seatsNeedingFace(3000), []);
+  assert.deepEqual(counter.seatsNeedingFace().map((s) => s.id), [B.id]);
+  run(counter, 2966, 5000, []);
+  assert.deepEqual(counter.seatsNeedingFace(), []);
+});
+
+// 세 사람이 각자 얼굴 옆으로 든 잔 (A, C 는 얼굴이 크고 아래쪽)
+const RAISED_A = cup(0.5, 0.47);
+const RAISED_C = cup(1.5, 0.47);
+
+test('건배처럼 다 같이 잔을 들어도 서로 마주 보면(카메라를 안 보면) 세지 않고 원도 안 뜸', () => {
+  const { counter } = setup();
+  const events = run(counter, 0, 3000, [RAISED_A, RAISED_B, RAISED_C], { yaw: (seat) => (seat.cx < 0.9 ? 0.8 : -0.8) });
+  assert.equal(events.length, 0);
+  const views = counter.updateCups([RAISED_A, RAISED_B, RAISED_C], 3100).tracks;
+  assert.equal(views.length, 3);
+  for (const v of views) {
+    assert.equal(v.state, 'noface');
+    assert.equal(v.progress, 0, '인증 원이 차지 않음');
+  }
+});
+
+test('셋이 잔을 들었는데 카메라를 보는 B만 셈', () => {
+  const { counter, A, B, C } = setup();
+  run(counter, 0, 2000, [RAISED_A, RAISED_B, RAISED_C], { yaw: (seat) => (seat === B ? 0.1 : 0.8) });
+  assert.equal(B.count, 1);
+  assert.equal(A.count + C.count, 0);
+});
+
+test('카메라를 보다가 고개를 돌리면 인증 시간이 처음부터 다시', () => {
+  const { counter, B } = setup();
+  // 0.3초 보다가 0.8초 동안 고개를 돌림
+  const e1 = run(counter, 0, 1100, [RAISED_B], { yaw: (seat, t) => (t < 300 ? 0 : 0.9) });
+  assert.equal(e1.length, 0);
+  // 다시 보기 시작해서 holdMs(0.5초)가 안 됨
+  const e2 = run(counter, 1166, 1500, [RAISED_B], { yaw: 0 });
+  assert.equal(e2.length, 0);
+  // 계속 보면 셈
+  const e3 = run(counter, 1666, 2000, [RAISED_B], { yaw: 0 });
+  assert.equal(e3.length, 1);
+});
+
+test('얼굴 인식이 한 번씩 얼굴을 놓쳐도 카메라를 보는 중으로 봐 줌', () => {
+  const { counter, B } = setup();
+  let n = 0;
+  for (let t = 0; t <= 1500; t += FRAME_MS) {
+    if (n++ % 2 === 0) counter.updateFaces([seatFace(B)], t); // 두 번에 한 번만 얼굴이 잡힘
+    counter.updateCups([RAISED_B], t);
+  }
+  assert.equal(B.count, 1);
 });
 
 test('카운트 시작 때 들고 있던 잔도, 내려놨다가 다시 들면 셈', () => {

@@ -11,6 +11,19 @@ import { makeTiles, nms, touchesInnerEdge } from './geometry.js';
 // 이 시간(ms) 안에 사물 인식 1회가 끝나면 충분히 빠르다고 보고 다른 실행 방식은 시험하지 않음
 const FAST_ENOUGH_MS = 60;
 
+/**
+ * 얼굴이 옆으로 돌아간 정도. 얼굴 인식이 함께 알려주는 눈·코 위치로 계산합니다.
+ * 코끝이 두 눈 가운데에서 (눈 사이 거리의) 몇 배만큼 옆으로 벗어났는지: 정면 ≈ 0, 30° ≈ 0.3, 45° ≈ 0.5.
+ * 눈·코 위치가 없으면(잔 인식 등) undefined.
+ */
+export function faceYaw(keypoints) {
+  if (!keypoints || keypoints.length < 3) return undefined;
+  const [eyeA, eyeB, nose] = keypoints;
+  const eyeDist = Math.abs(eyeB.x - eyeA.x);
+  if (eyeDist < 1e-6) return 9; // 두 눈이 겹쳐 보임 = 완전히 옆모습
+  return (nose.x - (eyeA.x + eyeB.x) / 2) / eyeDist;
+}
+
 /** 잠깐 쉬어서 밀린 터치·입력을 먼저 처리하게 함 */
 export const yieldToUI = () =>
   globalThis.scheduler?.yield ? globalThis.scheduler.yield() : new Promise((resolve) => setTimeout(resolve, 0));
@@ -171,6 +184,7 @@ export class Detectors {
           score: cat?.score ?? 0,
           label: cat?.categoryName || 'face',
           edge: touchesInnerEdge(local, tile),
+          yaw: faceYaw(det.keypoints),
         });
       }
     }
