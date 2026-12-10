@@ -776,3 +776,19 @@ button.ghost.on { background: rgba(255, 212, 59, 0.25); }
 
 /* app.js 가 화면 높이와 상태바 높이를 재는 데 쓰는 보이지 않는 요소 */
 .viewport-probe { position: fixed; top: 0; bottom: 0; left: 0; width: 0; padding-top: var(--safe-top); visibility: hidden; pointer-events: none; }
+
+/* 자리 등록: 렌즈 고르기 (모두 안 들어올 때 초광각으로) */
+.lens-box {
+  margin: 10px 0 12px;
+  padding: 12px;
+  border-radius: 14px;
+  background: rgba(255, 196, 0, 0.07);
+  border: 1px solid rgba(255, 196, 0, 0.22);
+}
+.lens-box summary { cursor: pointer; font-size: 14px; list-style: none; }
+.lens-box summary::-webkit-details-marker { display: none; }
+.lens-box summary::after { content: ' ›'; color: var(--accent); font-weight: 800; }
+.lens-box[open] summary::after { content: ' ⌄'; }
+.lens-box summary b { color: var(--accent); }
+.lens-box p { margin: 8px 0 6px; }
+.lens-box .setting { margin: 8px 0 0; }

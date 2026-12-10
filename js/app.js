@@ -4,6 +4,7 @@ import { DrinkCounter, DRINKS, SOJU_GLASSES_PER_BOTTLE } from './counter.js';
 import { loadDetectors } from './detector.js';
 import { CUP_GRIDS, CUP_MODE_SEATS, FACE_GRIDS, DEFAULT_SETTINGS } from './config.js';
 import { MotionMeter, toGray } from './motion.js';
+import { countPhrase, lensInfo, lensName, pickWidest, widestZoom } from './cameras.js';
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -45,10 +46,17 @@ const els = {
   btnRecalibrate: $('#btn-recalibrate'),
   btnClearSeats: $('#btn-clear-seats'),
   btnSetupDone: $('#btn-setup-done'),
+  lensBox: $('#lens-box'),
+  lensSelect: $('#lens-select'),
+  lensSummary: $('#lens-summary'),
+  zoomRow: $('#zoom-row'),
+  zoomRange: $('#zoom-range'),
+  zoomOut: $('#zoom-out'),
 };
 
 const SETTINGS_KEY = 'drinkcam.settings.v1';
 const SESSION_KEY = 'drinkcam.session.v1';
+const LENS_KEY = 'drinkcam.lens.v1'; // 고른 렌즈 { user: deviceId, environment: deviceId }
 const COUNTER_KEYS = [
   'holdMs', 'cooldownMs', 'minCupScore', 'raiseLimit', 'reach', 'ignoreAtMouth', 'drinkMode', 'beerSizeRatio', 'requireFace',
   'maxYaw',
@@ -77,6 +85,8 @@ const state = {
   facing: 'user',
   mirrored: false,
   stream: null,
+  cameraId: null, // 지금 쓰는 카메라(렌즈)의 deviceId
+  cameraLabel: '',
   detectors: null,
   settings: loadSettings(),
   counter: null,
@@ -104,6 +114,7 @@ const state = {
   measuredFps: 0,
   wakeLock: null,
   audio: null,
+  speechUnlocked: false,
   hintTimer: 0,
   startedAt: null, // 술자리 시작 시각 (Date.now())
   endedAt: null, // 끝내기를 누른 시각
@@ -328,39 +339,78 @@ async function playVideo() {
   state.videoDims ??= { W: v.videoWidth, H: v.videoHeight };
 }
 
-async function startCamera(facing) {
+function loadLens() {
+  try {
+    return JSON.parse(localStorage.getItem(LENS_KEY) || '{}') ?? {};
+  } catch {
+    return {};
+  }
+}
+
+function saveLens(facing, deviceId) {
+  try {
+    const lens = loadLens();
+    if (deviceId) lens[facing] = deviceId;
+    else delete lens[facing];
+    localStorage.setItem(LENS_KEY, JSON.stringify(lens));
+  } catch {
+    /* 저장 못 하면 다음에 기본 렌즈로 */
+  }
+}
+
+function cameraError(err) {
+  if (err?.name === 'NotAllowedError') {
+    return new Error('카메라 권한이 거부됐어요. 브라우저 설정에서 이 사이트의 카메라를 허용한 뒤 다시 시도해 주세요.');
+  }
+  if (err?.name === 'NotFoundError' || err?.name === 'OverconstrainedError') {
+    return new Error('사용할 수 있는 카메라를 찾지 못했어요.');
+  }
+  if (err?.name === 'NotReadableError') {
+    return new Error('다른 앱이 카메라를 쓰고 있어요. 그 앱을 닫고 다시 시도해 주세요.');
+  }
+  return err;
+}
+
+/**
+ * 카메라를 켬. deviceId를 주면 그 렌즈, 아니면 전에 고른 렌즈(없으면 facing 방향 기본 렌즈).
+ * 후면은 작은 소주잔까지 잡도록 1080p로 받습니다(초광각은 같은 잔이 더 작게 찍혀서).
+ * @param {'user'|'environment'} facing
+ * @param {{ deviceId?: string|null }} [opts]
+ */
+async function startCamera(facing, { deviceId } = {}) {
   if (!navigator.mediaDevices?.getUserMedia) {
     throw new Error('이 브라우저에서는 카메라를 쓸 수 없어요. https:// 주소로 열었는지 확인해 주세요.');
   }
   setLoading('카메라 켜는 중…');
   // 많은 안드로이드 폰은 카메라 두 개를 동시에 열지 못하므로, 새로 열기 전에 기존 카메라를 먼저 끔
   stopSource();
+  const chosen = deviceId ?? loadLens()[facing] ?? null;
+  const constraints = (id) => {
+    const hd = facing === 'environment';
+    const video = {
+      width: { ideal: hd ? 1920 : 1280 },
+      height: { ideal: hd ? 1080 : 720 },
+      frameRate: { ideal: 30 },
+    };
+    if (id) video.deviceId = { exact: id };
+    else video.facingMode = { ideal: facing };
+    return { audio: false, video };
+  };
   let stream;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: {
-        facingMode: { ideal: facing },
-        width: { ideal: 1280 },
-        height: { ideal: 720 },
-        frameRate: { ideal: 30 },
-      },
-    });
+    stream = await navigator.mediaDevices.getUserMedia(constraints(chosen));
   } catch (err) {
-    if (err?.name === 'NotAllowedError') {
-      throw new Error('카메라 권한이 거부됐어요. 브라우저 설정에서 이 사이트의 카메라를 허용한 뒤 다시 시도해 주세요.');
+    // 전에 고른 렌즈가 없어졌으면(기기·브라우저가 바뀜) 잊고 기본 렌즈로
+    if (!chosen || !['OverconstrainedError', 'NotFoundError', 'NotReadableError'].includes(err?.name)) throw cameraError(err);
+    if (!deviceId) saveLens(facing, null);
+    try {
+      stream = await navigator.mediaDevices.getUserMedia(constraints(null));
+    } catch (err2) {
+      throw cameraError(err2);
     }
-    if (err?.name === 'NotFoundError' || err?.name === 'OverconstrainedError') {
-      throw new Error('사용할 수 있는 카메라를 찾지 못했어요.');
-    }
-    if (err?.name === 'NotReadableError') {
-      throw new Error('다른 앱이 카메라를 쓰고 있어요. 그 앱을 닫고 다시 시도해 주세요.');
-    }
-    throw err;
   }
   state.stream = stream;
   state.source = 'camera';
-  state.facing = facing;
   // 화면을 끄거나 다른 앱으로 가는 등으로 카메라가 꺼지면 알아차리고 다시 켜거나 안내
   const track = stream.getVideoTracks()[0];
   track?.addEventListener('ended', () => {
@@ -368,10 +418,118 @@ async function startCamera(facing) {
   });
   state.lastFrameAt = performance.now();
   state.frameCbPending = false;
-  const reported = stream.getVideoTracks()[0]?.getSettings?.().facingMode;
-  state.mirrored = (reported || facing) === 'user';
+  const settings = track?.getSettings?.() ?? {};
+  state.cameraId = settings.deviceId ?? null;
+  state.cameraLabel = track?.label ?? '';
+  const actual = settings.facingMode || lensInfo(state.cameraLabel).facing || facing;
+  state.facing = actual === 'user' ? 'user' : 'environment';
+  state.mirrored = state.facing === 'user';
+  // 줌을 1보다 작게(0.5× 등) 할 수 있는 카메라면 가장 넓게
+  const zoom = widestZoom(track?.getCapabilities?.());
+  if (zoom != null) await track.applyConstraints({ advanced: [{ zoom }] }).catch(() => {});
   els.video.srcObject = stream;
   await playVideo();
+  renderLensUI();
+}
+
+/** 이 기기의 카메라 목록 (권한을 받은 뒤라야 이름이 나옴) */
+async function listCameras() {
+  try {
+    const all = await navigator.mediaDevices.enumerateDevices();
+    return all.filter((d) => d.kind === 'videoinput' && d.deviceId);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 후면 카메라를 처음 켤 때: 이름으로 초광각 렌즈를 찾을 수 있으면 그걸로 바꿈.
+ * (사람들이 가까이 앉아도 폰을 테이블 끝에 둘 수 있게)
+ */
+async function preferWidestLens() {
+  if (state.source !== 'camera' || state.facing !== 'environment' || loadLens().environment) return;
+  const best = pickWidest(await listCameras(), 'environment');
+  if (!best || best.deviceId === state.cameraId) return;
+  const prevId = state.cameraId;
+  try {
+    await startCamera('environment', { deviceId: best.deviceId });
+    saveLens('environment', best.deviceId);
+  } catch {
+    await startCamera('environment', { deviceId: prevId }).catch(() => startCamera('environment'));
+  }
+}
+
+/** 자리 등록 화면의 '카메라 렌즈' 목록과 줌 막대를 지금 카메라에 맞춤 */
+async function renderLensUI() {
+  if (!els.lensBox) return;
+  const cams = state.source === 'camera' ? await listCameras() : [];
+  els.lensBox.hidden = state.source !== 'camera';
+  if (state.source !== 'camera') return;
+  const sel = els.lensSelect;
+  sel.replaceChildren(
+    ...cams.map((d, i) => {
+      const o = document.createElement('option');
+      o.value = d.deviceId;
+      o.textContent = lensName(d, i);
+      return o;
+    }),
+  );
+  if (!cams.length || !cams.some((d) => d.deviceId === state.cameraId)) {
+    const o = document.createElement('option');
+    o.value = state.cameraId ?? '';
+    o.textContent = lensName({ label: state.cameraLabel }, cams.length);
+    sel.prepend(o);
+  }
+  sel.value = state.cameraId ?? '';
+  sel.disabled = cams.length < 2;
+  // 초광각으로 보는 중이면 그렇다고 알려 줌
+  const ultra = lensInfo(state.cameraLabel).kind === 'ultra';
+  els.lensSummary.replaceChildren(
+    document.createTextNode(ultra ? '🔭 초광각(가장 넓게)으로 보는 중 · ' : '🔭 모두 안 들어오나요? '),
+    Object.assign(document.createElement('b'), { textContent: ultra ? '렌즈 바꾸기' : '더 넓게 보기' }),
+  );
+  const track = state.stream?.getVideoTracks()[0];
+  const z = track?.getCapabilities?.().zoom;
+  const ok = z && typeof z.min === 'number' && typeof z.max === 'number' && z.max > z.min;
+  els.zoomRow.hidden = !ok;
+  if (ok) {
+    els.zoomRange.min = String(z.min);
+    els.zoomRange.max = String(Math.min(z.max, Math.max(z.min * 4, 2)));
+    els.zoomRange.step = String(z.step || 0.1);
+    const cur = track.getSettings?.().zoom ?? z.min;
+    els.zoomRange.value = String(cur);
+    els.zoomOut.textContent = `${Number(cur).toFixed(1)}×`;
+  }
+}
+
+/** 렌즈 목록에서 다른 카메라를 고름 */
+async function onLensChange() {
+  const id = els.lensSelect.value;
+  if (!id || id === state.cameraId || state.busy) return;
+  const cam = (await listCameras()).find((d) => d.deviceId === id);
+  const facing = lensInfo(cam?.label).facing ?? state.facing;
+  const prev = { facing: state.facing, id: state.cameraId };
+  state.busy = true;
+  try {
+    await startCamera(facing, { deviceId: id });
+    saveLens(state.facing, state.cameraId);
+    if (state.counter?.seats.length) showHint('렌즈를 바꿨어요. 모두 카메라를 본 뒤 "📐 위치 맞추기"를 눌러 주세요.', 0);
+    else showHint('렌즈를 바꿨어요. 모두 화면에 들어오면 "📸 얼굴 인식"을 눌러 주세요.', 5000);
+  } catch (err) {
+    toast(err?.message ?? '그 카메라를 켜지 못했어요');
+    await startCamera(prev.facing, { deviceId: prev.id }).catch((e) => showError(e));
+  } finally {
+    state.busy = false;
+    state.lastFrameAt = performance.now();
+    renderLensUI();
+  }
+}
+
+function onZoomInput() {
+  const track = state.stream?.getVideoTracks()[0];
+  const zoom = Number(els.zoomRange.value);
+  els.zoomOut.textContent = `${zoom.toFixed(1)}×`;
+  track?.applyConstraints({ advanced: [{ zoom }] }).catch(() => {});
 }
 
 async function startFile(url) {
@@ -382,6 +540,7 @@ async function startFile(url) {
   els.video.loop = true;
   els.video.src = url;
   await playVideo();
+  renderLensUI();
 }
 
 // ───────────────────────── AI 모델 ─────────────────────────
@@ -438,6 +597,38 @@ function unlockAudio() {
   } catch {
     state.audio = null;
   }
+  // 아이폰은 버튼을 누른 순간에 한 번 말해 둬야 나중에 음성 안내가 나와요
+  try {
+    if (window.speechSynthesis && !state.speechUnlocked) {
+      speechSynthesis.speak(new SpeechSynthesisUtterance(''));
+      state.speechUnlocked = true;
+    }
+  } catch {
+    /* 음성 안내를 지원하지 않는 브라우저 */
+  }
+}
+
+/** 음성 안내를 쓸지: 자동이면 화면이 사람들 쪽을 향하지 않을 때(후면 카메라)만 */
+function voiceOn() {
+  const v = state.settings.voice;
+  if (v === 'on') return true;
+  if (v !== 'auto') return false;
+  return state.source === 'camera' && state.facing === 'environment';
+}
+
+/** "민수, 소주 세 잔째" 처럼 소리 내어 알려 줌 (후면 카메라면 화면이 안 보이니까) */
+function announce(text) {
+  if (!voiceOn() || !window.speechSynthesis) return;
+  try {
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = 'ko-KR';
+    u.rate = 1.05;
+    const ko = speechSynthesis.getVoices?.().find((v) => /^ko/i.test(v.lang));
+    if (ko) u.voice = ko;
+    speechSynthesis.speak(u);
+  } catch {
+    /* 음성 안내 실패는 무시 */
+  }
 }
 
 async function requestWakeLock() {
@@ -471,8 +662,10 @@ async function start(kind, opts = {}) {
       clearSession();
     }
     state.endedAt = null;
-    if (kind === 'camera') await startCamera(opts.facing ?? 'user');
-    else await startFile(opts.url);
+    if (kind === 'camera') {
+      await startCamera(opts.facing ?? 'user');
+      await preferWidestLens();
+    } else await startFile(opts.url);
     await ensureDetectors();
     requestWakeLock();
     startLoop();
@@ -873,8 +1066,10 @@ function onAutoCount(ev) {
   const thumb = captureThumb(ev.box, seat);
   if (thumb) state.thumbs.set(ev.id, thumb);
   const d = DRINKS[ev.drink] ?? DRINKS.soju;
-  toast(`${seat.name} ${d.icon} ${d.label} +1 (${seat.counts[ev.drink] ?? seat.count}잔째)`, seat.color);
+  const n = seat.counts[ev.drink] ?? seat.count;
+  toast(`${seat.name} ${d.icon} ${d.label} +1 (${n}잔째)`, seat.color);
   feedback();
+  announce(countPhrase(seat.name, d.label, n));
   afterCountChange();
   setTimeout(() => renderScoreboard(), 1300);
 }
@@ -1705,6 +1900,7 @@ async function switchCamera() {
   const prev = state.facing;
   try {
     await startCamera(prev === 'user' ? 'environment' : 'user');
+    await preferWidestLens();
     state.openPanel = null;
     setMode('setup');
     showHint('카메라를 바꿨어요. "위치 맞추기"로 자리를 다시 잡아 주세요.', 0);
@@ -1780,6 +1976,7 @@ function onCameraLost() {
 /** 카메라를 다시 켜고 하던 일(자리 등록/카운트)로 돌아감. 안 되면 '카메라가 꺼졌어요' 화면 */
 async function restartCamera({ fromUser = false } = {}) {
   if (state.recovering) return;
+  if (fromUser) unlockAudio();
   state.recovering = true;
   const live = state.mode === 'setup' || state.mode === 'counting';
   const back = live ? state.mode : state.counter.seats.length ? 'counting' : 'setup';
@@ -2011,6 +2208,8 @@ function bindUI() {
 
   $('#btn-share').addEventListener('click', shareSummary);
   $('#btn-switch-camera').addEventListener('click', switchCamera);
+  els.lensSelect.addEventListener('change', onLensChange);
+  els.zoomRange.addEventListener('input', onZoomInput);
   $('#btn-reset-settings').addEventListener('click', () => {
     const model = state.settings.objectModel;
     state.settings = { ...DEFAULT_SETTINGS };

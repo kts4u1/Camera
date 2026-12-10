@@ -17,6 +17,10 @@
 //      등진 채 잔만 들면 세지 않아야 함
 //   D. 도중에 폰이 밀림: 움직이는 동안은 세지 않고, 멈춘 뒤 자리를 다시 맞춰 그 뒤에 든 잔을 제대로 셈.
 //      🏁 끝내기 → 결과 화면 → 계속 마시기, 카메라가 꺼졌을 때 다시 켜기
+//   E. 카메라 꺼짐: 자동으로 다시 켜고, 실패하면 '카메라가 꺼졌어요' 화면에서 다시 켜기
+//   F. 후면 초광각: 아이폰처럼 전면·후면·후면 초광각(줌 0.5×) 카메라가 있는 것처럼 꾸며서,
+//      '후면 넓게'로 시작하면 초광각을 골라 가장 넓은 줌을 쓰는지, 렌즈 목록으로 바꿀 수 있는지,
+//      후면이라 화면이 안 보이니 카운트를 음성으로 읽는지 확인
 //   (A~C 의 영상은 폰이 가만히 있는 장면이라 '폰 움직임'으로 잘못 보면 안 됨)
 
 import { spawn } from 'node:child_process';
@@ -183,11 +187,35 @@ try {
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
     const page = await ctx.newPage();
     watch(page, 'camera');
+    // 음성 안내는 실제로 소리 내지 않고 읽을 문구만 모음
+    await page.addInitScript(() => {
+      window.__spoken = [];
+      if (window.speechSynthesis) speechSynthesis.speak = (u) => window.__spoken.push(u.text);
+    });
     await page.goto(`${BASE}/?local=1`);
     await page.click('#btn-start-front');
-    await registerSeats(page, 'camera');
+    await registerSeats(page, 'camera', {
+      beforeDetect: async () => {
+        // 자리 등록 화면에 렌즈 고르기가 보이고, 지금 카메라가 골라져 있어야 함
+        await page.waitForFunction(() => document.querySelector('#lens-select').options.length >= 1);
+        const lens = await page.evaluate(() => ({
+          hidden: document.querySelector('#lens-box').hidden,
+          options: [...document.querySelector('#lens-select').options].map((o) => o.textContent),
+          value: document.querySelector('#lens-select').value,
+          cameraId: drinkcam.state.cameraId,
+        }));
+        assert.equal(lens.hidden, false, '[B] 카메라 모드에서는 렌즈 고르기가 보여야 함');
+        assert.equal(lens.value, lens.cameraId, '[B] 렌즈 목록에서 지금 카메라가 골라져 있어야 함');
+        console.log('   렌즈 목록:', lens.options.join(' / '));
+      },
+    });
     const mirrored = await page.evaluate(() => drinkcam.state.mirrored);
     assert.equal(mirrored, true, '전면 카메라는 좌우반전되어야 함');
+    // 전면 카메라 + 음성 '자동'이면 읽지 않음 → '항상'으로 바꿔서 카운트할 때 읽는지 확인
+    assert.equal(await page.evaluate(() => drinkcam.state.settings.voice), 'auto');
+    await page.click('#btn-settings');
+    await page.selectOption('select[data-setting="voice"]', 'on');
+    await page.click('#btn-settings');
     // 영상(12초)이 두 바퀴쯤 돌 때까지 기다림
     await page.waitForTimeout(26_000);
     await page.screenshot({ path: join(out, 'camera-2-counting.png') });
@@ -206,6 +234,13 @@ try {
     assert.ok(seats['왼쪽'] >= 1 && seats['왼쪽'] <= 3, `왼쪽 1~3잔 (실제 ${seats['왼쪽']})`);
     assert.ok(seats['오른쪽'] >= 1 && seats['오른쪽'] <= 3, `오른쪽 1~3잔 (실제 ${seats['오른쪽']})`);
     assert.ok(Math.abs(seats['왼쪽'] - seats['오른쪽']) <= 1, '두 사람이 비슷한 횟수로 세어져야 함');
+    const { spoken, autoCount } = await page.evaluate(() => ({
+      spoken: window.__spoken.filter((t) => t.trim()),
+      autoCount: drinkcam.counter.events.filter((e) => e.type === 'auto').length,
+    }));
+    console.log('   음성 안내:', spoken.join(' / '));
+    assert.equal(spoken.length, autoCount, '[B] 자동으로 셀 때마다 한 번씩 읽어야 함');
+    for (const t of spoken) assert.match(t, /^(왼쪽|오른쪽), (소주|맥주) (한|두|세|네) 잔째$/, `[B] 음성 문구 형식 (${t})`);
 
     // 카메라 전환: 기존 카메라를 끄고 다시 열어도 자리·기록은 유지되고 자리 확인 화면으로 돌아와야 함
     await page.click('#btn-settings');
@@ -386,6 +421,99 @@ try {
     console.log('   꺼짐 화면 → 다시 켜기 후 모드:', await page.evaluate(() => drinkcam.state.mode), '| 자리', await page.evaluate(() => drinkcam.counter.seats.length));
     assert.equal(await page.evaluate(() => drinkcam.counter.seats.length), 3, '다시 켜도 자리 유지');
     assert.ok((await page.evaluate(() => drinkcam.counter.total())) >= 1, '다시 켜도 기록 유지');
+    await ctx.close();
+  }
+
+  // ── F. 후면 초광각 렌즈 (아이폰처럼 카메라가 여러 개인 폰을 흉내) ──
+  if (run('F')) {
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+    const page = await ctx.newPage();
+    watch(page, 'wide');
+    await page.addInitScript(() => {
+      window.__spoken = [];
+      window.__zoom = [];
+      if (window.speechSynthesis) speechSynthesis.speak = (u) => window.__spoken.push(u.text);
+      const md = navigator.mediaDevices;
+      const realGum = md.getUserMedia.bind(md);
+      const realEnum = md.enumerateDevices.bind(md);
+      const LABEL = { 'front-cam': 'Front Camera', 'back-cam': 'Back Camera', 'uw-cam': 'Back Ultra Wide Camera' };
+      md.enumerateDevices = async () => {
+        const list = await realEnum();
+        const others = list.filter((d) => d.kind !== 'videoinput');
+        return [...Object.entries(LABEL).map(([deviceId, label]) => ({ deviceId, label, kind: 'videoinput', groupId: 'g' })), ...others];
+      };
+      md.getUserMedia = async (c) => {
+        const v = c?.video ?? {};
+        const want = v.facingMode?.ideal ?? v.facingMode;
+        const id = v.deviceId?.exact ?? (want === 'environment' ? 'back-cam' : 'front-cam');
+        if (!LABEL[id]) throw new DOMException('없는 카메라', 'OverconstrainedError');
+        const stream = await realGum({ audio: false, video: { width: v.width, height: v.height } });
+        const t = stream.getVideoTracks()[0];
+        const realSettings = t.getSettings.bind(t);
+        let zoom = id === 'uw-cam' ? 1 : undefined;
+        Object.defineProperty(t, 'label', { get: () => LABEL[id] });
+        t.getSettings = () => ({ ...realSettings(), deviceId: id, facingMode: id === 'front-cam' ? 'user' : 'environment', ...(zoom != null ? { zoom } : {}) });
+        t.getCapabilities = () => (id === 'uw-cam' ? { zoom: { min: 0.5, max: 5, step: 0.1 } } : {});
+        t.applyConstraints = async (cc) => {
+          const z = cc?.advanced?.[0]?.zoom;
+          if (z != null) {
+            zoom = z;
+            window.__zoom.push(`${id}:${z}`);
+          }
+        };
+        return stream;
+      };
+    });
+    await page.goto(`${BASE}/?local=1`);
+    await page.click('#btn-start-back');
+    await page.waitForFunction(() => drinkcam.state.mode === 'setup', null, { timeout: 120_000 });
+    const lensState = () =>
+      page.evaluate(() => ({
+        id: drinkcam.state.cameraId,
+        mirrored: drinkcam.state.mirrored,
+        saved: JSON.parse(localStorage.getItem('drinkcam.lens.v1') || '{}'),
+        selected: document.querySelector('#lens-select').value,
+        options: [...document.querySelector('#lens-select').options].map((o) => o.textContent),
+        zoomShown: !document.querySelector('#zoom-row').hidden,
+        zoom: window.__zoom.slice(),
+      }));
+    await page.waitForFunction(() => document.querySelector('#lens-select').value === 'uw-cam', null, { timeout: 10_000 });
+    let ls = await lensState();
+    console.log('F. 후면 넓게로 시작:', ls.id, '| 렌즈 목록:', ls.options.join(' / '), '| 줌:', ls.zoom.join(', '));
+    assert.equal(ls.id, 'uw-cam', '[F] 후면으로 시작하면 초광각 렌즈를 골라야 함');
+    assert.equal(ls.mirrored, false, '[F] 후면 카메라는 좌우반전하지 않음');
+    assert.equal(ls.saved.environment, 'uw-cam', '[F] 고른 렌즈를 기억해야 함');
+    assert.ok(ls.zoom.includes('uw-cam:0.5'), '[F] 0.5× 줌을 쓸 수 있으면 가장 넓게');
+    assert.ok(ls.zoomShown, '[F] 줌을 지원하면 줌 막대가 보여야 함');
+    assert.ok(ls.options.some((o) => o.includes('가장 넓게')), '[F] 초광각에 "가장 넓게" 표시');
+
+    assert.match(await page.textContent('#lens-summary'), /초광각/, '[F] 초광각으로 보는 중이라고 알려야 함');
+    // 렌즈 목록으로 전면 → 다시 초광각 (접힌 '더 넓게 보기'를 펼쳐서)
+    await page.click('#lens-summary');
+    await page.selectOption('#lens-select', 'front-cam');
+    await page.waitForFunction(() => drinkcam.state.cameraId === 'front-cam' && !drinkcam.state.busy, null, { timeout: 15_000 });
+    ls = await lensState();
+    assert.equal(ls.mirrored, true, '[F] 전면 렌즈로 바꾸면 좌우반전');
+    assert.equal(ls.saved.user, 'front-cam');
+    await page.selectOption('#lens-select', 'uw-cam');
+    await page.waitForFunction(() => drinkcam.state.cameraId === 'uw-cam' && !drinkcam.state.busy, null, { timeout: 15_000 });
+    await page.waitForFunction(() => document.querySelector('#video').videoWidth > 0);
+    ls = await lensState();
+    assert.equal(ls.mirrored, false, '[F] 초광각으로 돌아오면 좌우반전 아님');
+    console.log('   렌즈 바꾸기: 전면 → 초광각 OK | 좌우반전', ls.mirrored);
+
+    await registerSeats(page, 'wide');
+    await page.waitForTimeout(26_000);
+    const raw = await seatSummary(page);
+    const seats = byName(raw);
+    const { spoken, autoCount } = await page.evaluate(() => ({
+      spoken: window.__spoken.filter((t) => t.trim()),
+      autoCount: drinkcam.counter.events.filter((e) => e.type === 'auto').length,
+    }));
+    console.log('   결과:', byDrink(raw), '| 음성 안내:', spoken.join(' / '));
+    assert.equal(seats['가운데'], 0, '[F] 가운데 사람은 잔을 든 적이 없음');
+    assert.ok(seats['왼쪽'] >= 1 && seats['오른쪽'] >= 1, '[F] 양쪽 사람이 세어져야 함');
+    assert.equal(spoken.length, autoCount, '[F] 후면 카메라면 음성 안내가 자동으로 켜져 셀 때마다 읽어야 함');
     await ctx.close();
   }
 } catch (err) {

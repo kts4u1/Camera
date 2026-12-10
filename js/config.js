@@ -81,5 +81,6 @@ export const DEFAULT_SETTINGS = Object.freeze({
   faceIntervalMs: 1500,
   sound: true,
   vibrate: true,
+  voice: 'auto', // 카운트를 소리 내어 읽기: auto(후면 카메라일 때만) · on · off
   debug: false,
 });
