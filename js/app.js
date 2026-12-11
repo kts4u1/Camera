@@ -4,7 +4,7 @@ import { DrinkCounter, DRINKS, SOJU_GLASSES_PER_BOTTLE } from './counter.js';
 import { loadDetectors } from './detector.js';
 import { CUP_GRIDS, CUP_MODE_SEATS, FACE_GRIDS, DEFAULT_SETTINGS } from './config.js';
 import { MotionMeter, toGray } from './motion.js';
-import { countPhrase, lensInfo, lensName, pickWidest, widestZoom } from './cameras.js';
+import { countPhrase, lensInfo, lensName, orderLenses, pickWidest, savedLens, widestZoom } from './cameras.js';
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -347,10 +347,11 @@ function loadLens() {
   }
 }
 
-function saveLens(facing, deviceId) {
+/** 고른 렌즈를 { id, label }로 기억. 아이폰은 다시 열 때 deviceId가 바뀔 수 있어서 이름으로도 찾음 */
+function saveLens(facing, device) {
   try {
     const lens = loadLens();
-    if (deviceId) lens[facing] = deviceId;
+    if (device?.id) lens[facing] = { id: device.id, label: device.label ?? '' };
     else delete lens[facing];
     localStorage.setItem(LENS_KEY, JSON.stringify(lens));
   } catch {
@@ -384,7 +385,7 @@ async function startCamera(facing, { deviceId } = {}) {
   setLoading('카메라 켜는 중…');
   // 많은 안드로이드 폰은 카메라 두 개를 동시에 열지 못하므로, 새로 열기 전에 기존 카메라를 먼저 끔
   stopSource();
-  const chosen = deviceId ?? loadLens()[facing] ?? null;
+  const chosen = deviceId ?? savedLens(loadLens()[facing])?.id ?? null;
   const constraints = (id) => {
     const hd = facing === 'environment';
     const video = {
@@ -400,9 +401,8 @@ async function startCamera(facing, { deviceId } = {}) {
   try {
     stream = await navigator.mediaDevices.getUserMedia(constraints(chosen));
   } catch (err) {
-    // 전에 고른 렌즈가 없어졌으면(기기·브라우저가 바뀜) 잊고 기본 렌즈로
+    // 전에 고른 렌즈를 못 열면(deviceId가 바뀜 등) 일단 기본 렌즈로 열고, preferLens()가 이름으로 다시 찾음
     if (!chosen || !['OverconstrainedError', 'NotFoundError', 'NotReadableError'].includes(err?.name)) throw cameraError(err);
-    if (!deviceId) saveLens(facing, null);
     try {
       stream = await navigator.mediaDevices.getUserMedia(constraints(null));
     } catch (err2) {
@@ -425,7 +425,7 @@ async function startCamera(facing, { deviceId } = {}) {
   state.facing = actual === 'user' ? 'user' : 'environment';
   state.mirrored = state.facing === 'user';
   // 줌을 1보다 작게(0.5× 등) 할 수 있는 카메라면 가장 넓게
-  const zoom = widestZoom(track?.getCapabilities?.());
+  const zoom = widestZoom(track?.getCapabilities?.(), settings.zoom);
   if (zoom != null) await track.applyConstraints({ advanced: [{ zoom }] }).catch(() => {});
   els.video.srcObject = stream;
   await playVideo();
@@ -443,19 +443,27 @@ async function listCameras() {
 }
 
 /**
- * 후면 카메라를 처음 켤 때: 이름으로 초광각 렌즈를 찾을 수 있으면 그걸로 바꿈.
- * (사람들이 가까이 앉아도 폰을 테이블 끝에 둘 수 있게)
+ * 카메라를 켠 뒤 렌즈 맞추기:
+ *  - 전에 고른 렌즈가 있으면 그 렌즈로 (deviceId가 바뀌었으면 이름으로 찾아서)
+ *  - 처음이면 이름으로 초광각 렌즈를 찾아 그걸로. 전면 초광각(아이폰 17 등)이 있으면 화면이 사람들 쪽을
+ *    향한 채 넓게 볼 수 있고, 후면은 초광각이 가장 넓어서 사람들이 가까이 앉아도 폰을 테이블 끝에 둘 수 있음
  */
-async function preferWidestLens() {
-  if (state.source !== 'camera' || state.facing !== 'environment' || loadLens().environment) return;
-  const best = pickWidest(await listCameras(), 'environment');
-  if (!best || best.deviceId === state.cameraId) return;
+async function preferLens() {
+  if (state.source !== 'camera') return;
+  const facing = state.facing;
+  const saved = savedLens(loadLens()[facing]);
+  if (saved?.id === state.cameraId) return;
+  const cams = await listCameras();
+  const target = saved
+    ? cams.find((d) => d.deviceId === saved.id) ?? (saved.label ? cams.find((d) => d.label === saved.label) : null)
+    : pickWidest(cams, facing);
+  if (!target || target.deviceId === state.cameraId) return;
   const prevId = state.cameraId;
   try {
-    await startCamera('environment', { deviceId: best.deviceId });
-    saveLens('environment', best.deviceId);
+    await startCamera(facing, { deviceId: target.deviceId });
+    saveLens(state.facing, { id: state.cameraId, label: state.cameraLabel });
   } catch {
-    await startCamera('environment', { deviceId: prevId }).catch(() => startCamera('environment'));
+    await startCamera(facing, { deviceId: prevId }).catch(() => startCamera(facing));
   }
 }
 
@@ -467,7 +475,7 @@ async function renderLensUI() {
   if (state.source !== 'camera') return;
   const sel = els.lensSelect;
   sel.replaceChildren(
-    ...cams.map((d, i) => {
+    ...orderLenses(cams).map((d, i) => {
       const o = document.createElement('option');
       o.value = d.deviceId;
       o.textContent = lensName(d, i);
@@ -484,8 +492,9 @@ async function renderLensUI() {
   sel.disabled = cams.length < 2;
   // 초광각으로 보는 중이면 그렇다고 알려 줌
   const ultra = lensInfo(state.cameraLabel).kind === 'ultra';
+  const where = state.facing === 'user' ? '전면 초광각' : '후면 초광각(가장 넓게)';
   els.lensSummary.replaceChildren(
-    document.createTextNode(ultra ? '🔭 초광각(가장 넓게)으로 보는 중 · ' : '🔭 모두 안 들어오나요? '),
+    document.createTextNode(ultra ? `🔭 ${where}으로 보는 중 · ` : '🔭 모두 안 들어오나요? '),
     Object.assign(document.createElement('b'), { textContent: ultra ? '렌즈 바꾸기' : '더 넓게 보기' }),
   );
   const track = state.stream?.getVideoTracks()[0];
@@ -512,7 +521,7 @@ async function onLensChange() {
   state.busy = true;
   try {
     await startCamera(facing, { deviceId: id });
-    saveLens(state.facing, state.cameraId);
+    saveLens(state.facing, { id: state.cameraId, label: state.cameraLabel });
     if (state.counter?.seats.length) showHint('렌즈를 바꿨어요. 모두 카메라를 본 뒤 "📐 위치 맞추기"를 눌러 주세요.', 0);
     else showHint('렌즈를 바꿨어요. 모두 화면에 들어오면 "📸 얼굴 인식"을 눌러 주세요.', 5000);
   } catch (err) {
@@ -664,7 +673,7 @@ async function start(kind, opts = {}) {
     state.endedAt = null;
     if (kind === 'camera') {
       await startCamera(opts.facing ?? 'user');
-      await preferWidestLens();
+      await preferLens();
     } else await startFile(opts.url);
     await ensureDetectors();
     requestWakeLock();
@@ -1900,7 +1909,7 @@ async function switchCamera() {
   const prev = state.facing;
   try {
     await startCamera(prev === 'user' ? 'environment' : 'user');
-    await preferWidestLens();
+    await preferLens();
     state.openPanel = null;
     setMode('setup');
     showHint('카메라를 바꿨어요. "위치 맞추기"로 자리를 다시 잡아 주세요.', 0);
@@ -1984,7 +1993,10 @@ async function restartCamera({ fromUser = false } = {}) {
   setLoading('카메라 다시 켜는 중…');
   try {
     if (state.source === 'file') await playVideo();
-    else await startCamera(state.facing);
+    else {
+      await startCamera(state.facing);
+      await preferLens();
+    }
     await ensureDetectors();
     requestWakeLock();
     startLoop();

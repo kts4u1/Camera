@@ -689,3 +689,22 @@ test('한 사람의 센 잔 추적이 끊겼다가 다른 사람 잔과 이어�
   run(counter, 1666, 4000, [RAISED_A]);
   assert.equal(A.count, 1);
 });
+
+test('먼 자리의 큰 오인식 추적이 다른 사람이 든 작은 잔으로 건너가 붙지 않음 (느린 기기)', () => {
+  const { counter, A } = setup();
+  // 분석이 1.35초에 한 번뿐인 느린 기기: 잔이 두 번 보이면 바로 세어져야 함
+  const step = 1350;
+  const big = cup(1.31, 0.45, 0.25, 0.3, 0.34); // C 쪽 옷깃·장식 같은, 크고 점수 낮은 오인식
+  const soju = cup(0.5, 0.45, 0.045, 0.06); // A가 든 작은 소주잔 (화면 반대편)
+  let t = 0;
+  const tick = (dets) => {
+    counter.updateFaces(counter.seats.map(seatFace), t);
+    counter.updateCups(dets, t);
+    t += step;
+  };
+  for (let i = 0; i < 4; i++) tick([big]);
+  // 큰 오인식이 안 잡힌 순간 A가 잔을 듦 → 큰 추적에 이어 붙으면 '움직이는 중'이 되어 한 번을 손해 봄
+  tick([soju]);
+  tick([soju]);
+  assert.equal(A.count, 1, 'A 잔은 두 번 보였으니 세어져야 함');
+});

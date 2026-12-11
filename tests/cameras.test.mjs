@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { countPhrase, koCount, lensInfo, lensName, pickWidest, widestZoom } from '../js/cameras.js';
+import { countPhrase, koCount, lensInfo, lensName, orderLenses, pickWidest, savedLens, widestZoom } from '../js/cameras.js';
 
 const IPHONE_EN = [
   { kind: 'videoinput', deviceId: 'f', label: 'Front Camera' },
@@ -15,6 +15,14 @@ const IPHONE_KO = [
   { kind: 'videoinput', deviceId: 'b', label: '후면 카메라' },
   { kind: 'videoinput', deviceId: 'uw', label: '후면 울트라 와이드 카메라' },
   { kind: 'videoinput', deviceId: 'tele', label: '후면 망원 카메라' },
+];
+// 사용자 아이폰(전면 초광각이 있는 기종)에서 실제로 나온 목록, 나온 순서 그대로
+const IPHONE_FRONT_UW = [
+  { kind: 'videoinput', deviceId: 'fuw', label: '전면 울트라 와이드 카메라' },
+  { kind: 'videoinput', deviceId: 'dw', label: '후면 듀얼 와이드 카메라' },
+  { kind: 'videoinput', deviceId: 'uw', label: '후면 울트라 와이드 카메라' },
+  { kind: 'videoinput', deviceId: 'b', label: '후면 카메라' },
+  { kind: 'videoinput', deviceId: 'f', label: '전면 카메라' },
 ];
 const ANDROID = [
   { kind: 'videoinput', deviceId: 'a0', label: 'camera2 0, facing back' },
@@ -44,12 +52,17 @@ test('후면은 이름으로 확실한 초광각만 자동으로 고름, 모르�
   assert.equal(pickWidest(ANDROID, 'environment'), null); // 번호만 있어서 모름 → 기본 렌즈 그대로
   assert.equal(pickWidest(IPHONE_EN, 'user'), null); // 전면에는 초광각이 없음
   assert.equal(pickWidest([], 'environment'), null);
+  // 전면 초광각이 있는 아이폰: 전면은 전면 초광각, 후면은 후면 초광각
+  assert.equal(pickWidest(IPHONE_FRONT_UW, 'user')?.deviceId, 'fuw');
+  assert.equal(pickWidest(IPHONE_FRONT_UW, 'environment')?.deviceId, 'uw');
   // 권한 전에는 deviceId·이름이 비어 있음
   assert.equal(pickWidest([{ kind: 'videoinput', deviceId: '', label: '' }], 'environment'), null);
 });
 
 test('렌즈 목록 이름: 초광각·망원 표시, 안드로이드 번호는 우리말로', () => {
   assert.equal(lensName(IPHONE_KO[2], 2), '🔭 후면 울트라 와이드 카메라 (가장 넓게)');
+  assert.equal(lensName(IPHONE_FRONT_UW[0], 0), '🔭 전면 울트라 와이드 카메라 (추천)');
+  assert.equal(lensName(IPHONE_FRONT_UW[1], 1), '후면 듀얼 와이드 카메라');
   assert.equal(lensName(IPHONE_KO[3], 3), '후면 망원 카메라 (좁게)');
   assert.equal(lensName(ANDROID[0], 0), '후면 카메라 0');
   assert.equal(lensName(ANDROID[1], 1), '전면 카메라 1');
@@ -57,9 +70,26 @@ test('렌즈 목록 이름: 초광각·망원 표시, 안드로이드 번호는 
   assert.equal(lensName({ label: 'FaceTime HD Camera' }, 0), '전면 · FaceTime HD Camera');
 });
 
-test('줌을 1보다 작게 할 수 있을 때만 가장 넓은 줌을 씀', () => {
+test('렌즈 목록 순서: 전면 초광각 → 후면 초광각 → 나머지는 원래 순서', () => {
+  assert.deepEqual(orderLenses(IPHONE_FRONT_UW).map((d) => d.deviceId), ['fuw', 'uw', 'dw', 'b', 'f']);
+  assert.deepEqual(orderLenses(ANDROID).map((d) => d.deviceId), ['a0', 'a1', 'a2']);
+  assert.deepEqual(orderLenses(IPHONE_EN).map((d) => d.deviceId), ['uw', 'f', 'b', 'tri', 'dw', 'tele']);
+});
+
+test('저장한 렌즈 읽기: { id, label } 과 예전 문자열 형식', () => {
+  assert.deepEqual(savedLens({ id: 'uw', label: '후면 울트라 와이드 카메라' }), { id: 'uw', label: '후면 울트라 와이드 카메라' });
+  assert.deepEqual(savedLens('abc'), { id: 'abc', label: '' });
+  assert.equal(savedLens(null), null);
+  assert.equal(savedLens({ label: 'x' }), null);
+});
+
+test('가장 넓게: 1보다 작은 줌을 쓸 수 있거나, 묶음 카메라가 당겨진 줌으로 시작했을 때만', () => {
   assert.equal(widestZoom({ zoom: { min: 0.5, max: 10 } }), 0.5);
+  assert.equal(widestZoom({ zoom: { min: 0.5, max: 10 } }, 1), 0.5);
+  assert.equal(widestZoom({ zoom: { min: 0.5, max: 10 } }, 0.5), null); // 이미 가장 넓음
   assert.equal(widestZoom({ zoom: { min: 1, max: 8 } }), null);
+  assert.equal(widestZoom({ zoom: { min: 1, max: 8 } }, 1), null); // 전면 초광각 1.0× (사용자 화면)
+  assert.equal(widestZoom({ zoom: { min: 1, max: 6 } }, 2), 1); // 듀얼 와이드가 2×로 시작하면 1×(넓은 렌즈)로
   assert.equal(widestZoom({}), null);
   assert.equal(widestZoom(undefined), null);
   assert.equal(widestZoom({ zoom: { min: 0, max: 2 } }), null);

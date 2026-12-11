@@ -537,14 +537,19 @@ export class DrinkCounter {
     // 1-2) 크게 움직인 잔: 남은 추적과 남은 인식 결과를 더 넓은 범위에서 이어 붙임.
     //      새 잔으로 취급하면, 흔드는 잔이 예전 위치를 지나칠 때 옛 추적이 되살아나 멈춘 것으로 오인할 수 있음.
     //      이어 붙이면 이동 거리가 크게 잡혀 '흔드는 중'으로 판정되고 인증 시간이 초기화됨.
+    //      같은 잔이니 크기가 비슷해야 하고(높이 2배 이내), 거리는 둘 중 작은 상자 기준으로 잼.
+    //      큰 상자 기준이면, 크게 잡힌 오인식(옷깃 등) 추적이 화면 반대편 사람의 작은 소주잔에 붙어 버림.
     const far = [];
     this.tracks.forEach((t, ti) => {
       if (usedT.has(ti)) return;
       const tc = center(t.box);
       dets.forEach((d, di) => {
         if (usedD.has(di)) return;
+        const ratio = Math.max(t.box.h, d.h) / Math.max(Math.min(t.box.h, d.h), 1e-6);
+        if (ratio > 2) return;
         const dc = center(d);
-        const dist = Math.hypot(tc.x - dc.x, tc.y - dc.y) / Math.max(t.box.w, t.box.h, 1e-6);
+        const size = Math.min(Math.max(t.box.w, t.box.h), Math.max(d.w, d.h));
+        const dist = Math.hypot(tc.x - dc.x, tc.y - dc.y) / Math.max(size, 1e-6);
         if (dist <= 4) far.push({ ti, di, dist });
       });
     });

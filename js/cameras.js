@@ -51,21 +51,50 @@ export function lensName(device, index) {
   const android = /^camera2?\s*(\d+)\s*,\s*facing\s*(front|back)/i.exec(label);
   if (android) name = `${android[2].toLowerCase() === 'front' ? '전면' : '후면'} 카메라 ${android[1]}`;
   if (!name) name = `카메라 ${index + 1}`;
-  if (kind === 'ultra') name = `🔭 ${name} (가장 넓게)`;
+  // 전면 초광각(아이폰 17 등)은 화면이 사람들 쪽을 향한 채 넓게 볼 수 있어서 추천,
+  // 후면 초광각은 가장 넓지만 화면이 반대쪽을 봄
+  if (kind === 'ultra') name = `🔭 ${name} (${facing === 'user' ? '추천' : '가장 넓게'})`;
   else if (kind === 'tele') name += ' (좁게)';
   else if (facing === 'user' && !/전면|front/i.test(name)) name = `전면 · ${name}`;
   return name;
 }
 
 /**
- * 줌을 지원하는 카메라에서 1보다 작은 줌(0.5× 등)을 쓸 수 있으면 그 최솟값.
- * 1 이상이거나 지원하지 않으면 null (그대로 둠).
- * @param {{ zoom?: { min?: number, max?: number } } | null | undefined} caps track.getCapabilities()
+ * 렌즈 목록 순서: 전면 초광각(추천) → 후면 초광각 → 나머지(원래 순서).
+ * @template {{ label: string }} T
+ * @param {T[]} devices
+ * @returns {T[]}
  */
-export function widestZoom(caps) {
+export function orderLenses(devices) {
+  const rank = (d) => {
+    const { facing, kind } = lensInfo(d.label);
+    if (kind !== 'ultra') return 2;
+    return facing === 'user' ? 0 : 1;
+  };
+  return devices.map((d, i) => ({ d, i, r: rank(d) })).sort((a, b) => a.r - b.r || a.i - b.i).map((x) => x.d);
+}
+
+/**
+ * 가장 넓게 보려면 맞출 줌. 지금보다 넓게 할 수 없거나 줌을 지원하지 않으면 null (그대로 둠).
+ *  - 1보다 작은 줌(0.5× 등)을 쓸 수 있는 카메라
+ *  - 아이폰 '듀얼 와이드'처럼 렌즈 여러 개를 묶은 카메라가 넓은 렌즈보다 당겨진 줌으로 시작한 경우
+ * @param {{ zoom?: { min?: number, max?: number } } | null | undefined} caps track.getCapabilities()
+ * @param {number | undefined} [current] track.getSettings().zoom
+ */
+export function widestZoom(caps, current) {
   const z = caps?.zoom;
-  if (!z || typeof z.min !== 'number' || !(z.min < 1) || !(z.min > 0)) return null;
-  return z.min;
+  if (!z || typeof z.min !== 'number' || !(z.min > 0)) return null;
+  if (z.min < 1) return current != null && current <= z.min + 1e-6 ? null : z.min;
+  if (typeof current === 'number' && current > z.min + 1e-6) return z.min;
+  return null;
+}
+
+/** 저장해 둔 렌즈 { id, label } (예전 형식인 deviceId 문자열도 읽음) */
+export function savedLens(entry) {
+  if (!entry) return null;
+  if (typeof entry === 'string') return { id: entry, label: '' };
+  if (typeof entry.id !== 'string' || !entry.id) return null;
+  return { id: entry.id, label: String(entry.label ?? '') };
 }
 
 const UNITS = ['', '한', '두', '세', '네', '다섯', '여섯', '일곱', '여덟', '아홉'];

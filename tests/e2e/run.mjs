@@ -18,8 +18,8 @@
 //   D. 도중에 폰이 밀림: 움직이는 동안은 세지 않고, 멈춘 뒤 자리를 다시 맞춰 그 뒤에 든 잔을 제대로 셈.
 //      🏁 끝내기 → 결과 화면 → 계속 마시기, 카메라가 꺼졌을 때 다시 켜기
 //   E. 카메라 꺼짐: 자동으로 다시 켜고, 실패하면 '카메라가 꺼졌어요' 화면에서 다시 켜기
-//   F. 후면 초광각: 아이폰처럼 전면·후면·후면 초광각(줌 0.5×) 카메라가 있는 것처럼 꾸며서,
-//      '후면 넓게'로 시작하면 초광각을 골라 가장 넓은 줌을 쓰는지, 렌즈 목록으로 바꿀 수 있는지,
+//   F. 초광각 렌즈: 실제 아이폰에서 나온 렌즈 목록(전면 초광각·후면 듀얼 와이드·후면 초광각·후면·전면)을 흉내 내서,
+//      전면/후면으로 시작하면 그쪽 초광각을 고르는지, 가장 넓은 줌, 렌즈 목록 정렬·바꾸기,
 //      후면이라 화면이 안 보이니 카운트를 음성으로 읽는지 확인
 //   (A~C 의 영상은 폰이 가만히 있는 장면이라 '폰 움직임'으로 잘못 보면 안 됨)
 
@@ -424,83 +424,141 @@ try {
     await ctx.close();
   }
 
-  // ── F. 후면 초광각 렌즈 (아이폰처럼 카메라가 여러 개인 폰을 흉내) ──
+  // ── F. 초광각 렌즈 (사용자 아이폰에서 나온 렌즈 목록을 그대로 흉내) ──
   if (run('F')) {
-    const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
-    const page = await ctx.newPage();
-    watch(page, 'wide');
-    await page.addInitScript(() => {
-      window.__spoken = [];
-      window.__zoom = [];
-      if (window.speechSynthesis) speechSynthesis.speak = (u) => window.__spoken.push(u.text);
-      const md = navigator.mediaDevices;
-      const realGum = md.getUserMedia.bind(md);
-      const realEnum = md.enumerateDevices.bind(md);
-      const LABEL = { 'front-cam': 'Front Camera', 'back-cam': 'Back Camera', 'uw-cam': 'Back Ultra Wide Camera' };
-      md.enumerateDevices = async () => {
-        const list = await realEnum();
-        const others = list.filter((d) => d.kind !== 'videoinput');
-        return [...Object.entries(LABEL).map(([deviceId, label]) => ({ deviceId, label, kind: 'videoinput', groupId: 'g' })), ...others];
-      };
-      md.getUserMedia = async (c) => {
-        const v = c?.video ?? {};
-        const want = v.facingMode?.ideal ?? v.facingMode;
-        const id = v.deviceId?.exact ?? (want === 'environment' ? 'back-cam' : 'front-cam');
-        if (!LABEL[id]) throw new DOMException('없는 카메라', 'OverconstrainedError');
-        const stream = await realGum({ audio: false, video: { width: v.width, height: v.height } });
-        const t = stream.getVideoTracks()[0];
-        const realSettings = t.getSettings.bind(t);
-        let zoom = id === 'uw-cam' ? 1 : undefined;
-        Object.defineProperty(t, 'label', { get: () => LABEL[id] });
-        t.getSettings = () => ({ ...realSettings(), deviceId: id, facingMode: id === 'front-cam' ? 'user' : 'environment', ...(zoom != null ? { zoom } : {}) });
-        t.getCapabilities = () => (id === 'uw-cam' ? { zoom: { min: 0.5, max: 5, step: 0.1 } } : {});
-        t.applyConstraints = async (cc) => {
-          const z = cc?.advanced?.[0]?.zoom;
-          if (z != null) {
-            zoom = z;
-            window.__zoom.push(`${id}:${z}`);
-          }
+    // 전면 초광각·후면 듀얼 와이드·후면 초광각·후면·전면 (실제 아이폰 목록과 같은 순서·이름)
+    const mockLenses = (ctx) =>
+      ctx.addInitScript(() => {
+        window.__spoken = [];
+        window.__zoom = [];
+        if (window.speechSynthesis) speechSynthesis.speak = (u) => window.__spoken.push(u.text);
+        const md = navigator.mediaDevices;
+        const realGum = md.getUserMedia.bind(md);
+        const realEnum = md.enumerateDevices.bind(md);
+        const LABEL = {
+          'front-uw': '전면 울트라 와이드 카메라',
+          'dw-cam': '후면 듀얼 와이드 카메라',
+          'uw-cam': '후면 울트라 와이드 카메라',
+          'back-cam': '후면 카메라',
+          'front-cam': '전면 카메라',
         };
-        return stream;
-      };
-    });
-    await page.goto(`${BASE}/?local=1`);
-    await page.click('#btn-start-back');
-    await page.waitForFunction(() => drinkcam.state.mode === 'setup', null, { timeout: 120_000 });
-    const lensState = () =>
+        // 줌: 후면 초광각은 0.5×까지, 듀얼 와이드는 2×로 시작(1× = 넓은 렌즈), 전면 초광각은 1.0×가 가장 넓음(사용자 화면)
+        const ZOOM = { 'uw-cam': [0.5, 5, 1], 'dw-cam': [1, 6, 2], 'front-uw': [1, 3, 1] };
+        md.enumerateDevices = async () => {
+          const list = await realEnum();
+          const others = list.filter((d) => d.kind !== 'videoinput');
+          return [...Object.entries(LABEL).map(([deviceId, label]) => ({ deviceId, label, kind: 'videoinput', groupId: 'g' })), ...others];
+        };
+        md.getUserMedia = async (c) => {
+          const v = c?.video ?? {};
+          const want = v.facingMode?.ideal ?? v.facingMode;
+          const id = v.deviceId?.exact ?? (want === 'environment' ? 'back-cam' : 'front-cam');
+          if (!LABEL[id]) throw new DOMException('없는 카메라', 'OverconstrainedError');
+          const stream = await realGum({ audio: false, video: { width: v.width, height: v.height } });
+          const t = stream.getVideoTracks()[0];
+          const realSettings = t.getSettings.bind(t);
+          const zr = ZOOM[id];
+          let zoom = zr ? zr[2] : undefined;
+          Object.defineProperty(t, 'label', { get: () => LABEL[id] });
+          t.getSettings = () => ({ ...realSettings(), deviceId: id, facingMode: id.startsWith('front') ? 'user' : 'environment', ...(zoom != null ? { zoom } : {}) });
+          t.getCapabilities = () => (zr ? { zoom: { min: zr[0], max: zr[1], step: 0.1 } } : {});
+          t.applyConstraints = async (cc) => {
+            const z = cc?.advanced?.[0]?.zoom;
+            if (z != null) {
+              zoom = z;
+              window.__zoom.push(`${id}:${z}`);
+            }
+          };
+          return stream;
+        };
+      });
+    const lensState = (page) =>
       page.evaluate(() => ({
         id: drinkcam.state.cameraId,
         mirrored: drinkcam.state.mirrored,
         saved: JSON.parse(localStorage.getItem('drinkcam.lens.v1') || '{}'),
-        selected: document.querySelector('#lens-select').value,
-        options: [...document.querySelector('#lens-select').options].map((o) => o.textContent),
+        options: [...document.querySelector('#lens-select').options].map((o) => o.value + '=' + o.textContent),
+        summary: document.querySelector('#lens-summary').textContent,
         zoomShown: !document.querySelector('#zoom-row').hidden,
         zoom: window.__zoom.slice(),
       }));
-    await page.waitForFunction(() => document.querySelector('#lens-select').value === 'uw-cam', null, { timeout: 10_000 });
-    let ls = await lensState();
-    console.log('F. 후면 넓게로 시작:', ls.id, '| 렌즈 목록:', ls.options.join(' / '), '| 줌:', ls.zoom.join(', '));
-    assert.equal(ls.id, 'uw-cam', '[F] 후면으로 시작하면 초광각 렌즈를 골라야 함');
+
+    // 1) 전면으로 시작: 브라우저가 일반 전면 카메라를 줘도 전면 초광각으로 바꿈 (화면은 사람들 쪽 그대로)
+    {
+      const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+      await mockLenses(ctx);
+      const page = await ctx.newPage();
+      watch(page, 'wide-front');
+      await page.goto(`${BASE}/?local=1`);
+      await page.click('#btn-start-front');
+      await page.waitForFunction(() => drinkcam.state.mode === 'setup' && document.querySelector('#lens-select').value === 'front-uw', null, { timeout: 120_000 });
+      const ls = await lensState(page);
+      console.log('F. 전면으로 시작:', ls.id, '| 렌즈 목록:', ls.options.map((o) => o.split('=')[1]).join(' / '), '| 안내:', ls.summary);
+      assert.equal(ls.id, 'front-uw', '[F] 전면으로 시작하면 전면 초광각을 골라야 함');
+      assert.equal(ls.mirrored, true, '[F] 전면 초광각도 좌우반전');
+      assert.equal(ls.saved.user?.label, '전면 울트라 와이드 카메라', '[F] 고른 렌즈를 이름과 함께 기억');
+      assert.deepEqual(ls.options.map((o) => o.split('=')[0]), ['front-uw', 'uw-cam', 'dw-cam', 'back-cam', 'front-cam'], '[F] 초광각이 위로 오게 정렬');
+      assert.match(ls.options[0], /\(추천\)/, '[F] 전면 초광각에 추천 표시');
+      assert.ok(!ls.zoom.length, '[F] 전면 초광각 1.0×는 이미 가장 넓으니 줌을 건드리지 않음');
+      assert.equal(await page.evaluate(() => drinkcam.state.settings.voice), 'auto');
+      await ctx.close();
+    }
+
+    // 1-2) 다음에 열었더니 deviceId가 바뀜(아이폰에서 생길 수 있음): 이름으로 같은 렌즈를 다시 찾아야 함
+    {
+      const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+      await mockLenses(ctx);
+      await ctx.addInitScript(() => {
+        if (!sessionStorage.getItem('seeded')) {
+          localStorage.setItem('drinkcam.lens.v1', JSON.stringify({ environment: { id: 'old-id', label: '후면 듀얼 와이드 카메라' } }));
+          sessionStorage.setItem('seeded', '1');
+        }
+      });
+      const page = await ctx.newPage();
+      watch(page, 'wide-stale');
+      await page.goto(`${BASE}/?local=1`);
+      await page.click('#btn-start-back');
+      await page.waitForFunction(() => drinkcam.state.mode === 'setup' && drinkcam.state.cameraId === 'dw-cam', null, { timeout: 120_000 });
+      const ls = await lensState(page);
+      assert.equal(ls.saved.environment?.id, 'dw-cam', '[F] 바뀐 deviceId로 다시 기억');
+      console.log('   deviceId가 바뀌어도 이름으로 찾음:', ls.id, '(초광각 대신 전에 고른 렌즈 유지)');
+      await ctx.close();
+    }
+
+    // 2) 후면으로 시작: 후면 초광각 + 0.5×, 렌즈 바꾸기(듀얼 와이드는 넓은 렌즈로, 전면), 음성 안내
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+    await mockLenses(ctx);
+    const page = await ctx.newPage();
+    watch(page, 'wide');
+    await page.goto(`${BASE}/?local=1`);
+    await page.click('#btn-start-back');
+    await page.waitForFunction(() => drinkcam.state.mode === 'setup' && document.querySelector('#lens-select').value === 'uw-cam', null, { timeout: 120_000 });
+    let ls = await lensState(page);
+    console.log('   후면으로 시작:', ls.id, '| 줌:', ls.zoom.join(', '), '| 안내:', ls.summary);
+    assert.equal(ls.id, 'uw-cam', '[F] 후면으로 시작하면 후면 초광각을 골라야 함');
     assert.equal(ls.mirrored, false, '[F] 후면 카메라는 좌우반전하지 않음');
-    assert.equal(ls.saved.environment, 'uw-cam', '[F] 고른 렌즈를 기억해야 함');
+    assert.equal(ls.saved.environment?.id, 'uw-cam', '[F] 고른 렌즈를 기억해야 함');
     assert.ok(ls.zoom.includes('uw-cam:0.5'), '[F] 0.5× 줌을 쓸 수 있으면 가장 넓게');
     assert.ok(ls.zoomShown, '[F] 줌을 지원하면 줌 막대가 보여야 함');
-    assert.ok(ls.options.some((o) => o.includes('가장 넓게')), '[F] 초광각에 "가장 넓게" 표시');
+    assert.match(ls.summary, /후면 초광각/, '[F] 후면 초광각으로 보는 중이라고 알려야 함');
 
-    assert.match(await page.textContent('#lens-summary'), /초광각/, '[F] 초광각으로 보는 중이라고 알려야 함');
-    // 렌즈 목록으로 전면 → 다시 초광각 (접힌 '더 넓게 보기'를 펼쳐서)
+    // 렌즈 목록으로 바꾸기 (접힌 '렌즈 바꾸기'를 펼쳐서)
     await page.click('#lens-summary');
-    await page.selectOption('#lens-select', 'front-cam');
-    await page.waitForFunction(() => drinkcam.state.cameraId === 'front-cam' && !drinkcam.state.busy, null, { timeout: 15_000 });
-    ls = await lensState();
+    const pick = async (id) => {
+      await page.selectOption('#lens-select', id);
+      await page.waitForFunction((want) => drinkcam.state.cameraId === want && !drinkcam.state.busy, id, { timeout: 15_000 });
+      await page.waitForFunction(() => document.querySelector('#video').videoWidth > 0);
+      return lensState(page);
+    };
+    ls = await pick('dw-cam');
+    assert.ok(ls.zoom.includes('dw-cam:1'), '[F] 듀얼 와이드가 2×로 시작하면 1×(넓은 렌즈)로 맞춤');
+    ls = await pick('front-uw');
     assert.equal(ls.mirrored, true, '[F] 전면 렌즈로 바꾸면 좌우반전');
-    assert.equal(ls.saved.user, 'front-cam');
-    await page.selectOption('#lens-select', 'uw-cam');
-    await page.waitForFunction(() => drinkcam.state.cameraId === 'uw-cam' && !drinkcam.state.busy, null, { timeout: 15_000 });
-    await page.waitForFunction(() => document.querySelector('#video').videoWidth > 0);
-    ls = await lensState();
-    assert.equal(ls.mirrored, false, '[F] 초광각으로 돌아오면 좌우반전 아님');
-    console.log('   렌즈 바꾸기: 전면 → 초광각 OK | 좌우반전', ls.mirrored);
+    assert.equal(ls.saved.user?.id, 'front-uw');
+    ls = await pick('uw-cam');
+    assert.equal(ls.mirrored, false, '[F] 후면 초광각으로 돌아오면 좌우반전 아님');
+    assert.equal(ls.saved.environment?.id, 'uw-cam');
+    console.log('   렌즈 바꾸기: 후면 초광각 → 듀얼 와이드(1×) → 전면 초광각 → 후면 초광각 OK');
 
     await registerSeats(page, 'wide');
     await page.waitForTimeout(26_000);
