@@ -100,12 +100,14 @@ npm start
 
 ### 휴대폰에서 쓰기: GitHub Pages로 배포
 
-이 저장소는 빌드 과정 없는 정적 웹페이지라서 그대로 올리면 됩니다.
+이 저장소는 빌드 과정 없는 정적 웹페이지라서 그대로 올리면 됩니다. 지금은 **`main` 브랜치에서 https://kts4u1.github.io/Camera/ 로 배포**되고 있어서,
+`main`에 올리면 1~2분 뒤 사이트에 반영됩니다.
 
-1. 이 브랜치를 `main`에 합칩니다.
-2. GitHub 저장소 → **Settings → Pages** → Source를 `Deploy from a branch`, Branch를 `main` / `(root)`로 저장합니다.
-3. 1~2분 뒤 표시되는 `https://<아이디>.github.io/<저장소>/` 주소를 휴대폰에서 엽니다.
-4. (선택) 브라우저 메뉴의 **홈 화면에 추가**를 누르면 앱처럼 전체 화면으로 실행됩니다.
+직접 새로 배포하려면:
+
+1. GitHub 저장소 → **Settings → Pages** → Source를 `Deploy from a branch`, Branch를 `main` / `(root)`로 저장합니다.
+2. 1~2분 뒤 표시되는 `https://<아이디>.github.io/<저장소>/` 주소를 휴대폰에서 엽니다.
+3. (선택) 브라우저 메뉴의 **홈 화면에 추가**를 누르면 앱처럼 전체 화면으로 실행됩니다.
 
 Netlify, Vercel, Cloudflare Pages 같은 정적 호스팅에 폴더를 그대로 올려도 됩니다.
 
